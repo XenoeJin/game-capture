@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QStackedLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QLineEdit>
@@ -258,6 +259,16 @@ class MainWindow : public QMainWindow {
     std::vector<versus::video::CameraMode> cameraModes_;
     bool cameraFpsPicked_ = false;
     QLabel *cameraModeWarning_ = nullptr;
+    // Fork: preview drawn by the graphics card, before and during the stream.
+    class PreviewSurface *previewSurface_ = nullptr;
+    QStackedLayout *previewStack_ = nullptr;
+    QCheckBox *smoothPreviewCheck_ = nullptr;
+    QLabel *previewRateLabel_ = nullptr;
+    class IdlePreviewSource *idlePreview_ = nullptr;
+    QString idlePreviewFailedKey_;
+    qint64 idlePreviewFailedAtMs_ = 0;
+    void updatePreviewSurface();
+    void stopIdlePreview();
     // Fork: for the new-pictures rate and the frozen-source warning.
     uint64_t lastPicturesChanged_ = 0;
     qint64 lastPicturesChangedAtMs_ = 0;

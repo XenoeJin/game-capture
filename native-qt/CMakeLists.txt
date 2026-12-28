@@ -271,6 +271,7 @@ set(VERSUS_COMMON_SOURCES
     src/ui/update_checker.cpp
     src/ui/window_list_widget.cpp
     src/ui/stats_panel.cpp
+    src/ui/preview_surface.cpp
     src/signaling/vdo_signaling.cpp
     src/webrtc/webrtc_client.cpp
     src/output/output_config.cpp
@@ -293,6 +294,7 @@ set(VERSUS_HEADERS
     include/versus/ui/update_checker.h
     include/versus/ui/window_list_widget.h
     include/versus/ui/stats_panel.h
+    include/versus/ui/preview_surface.h
     include/versus/signaling/vdo_signaling.h
     include/versus/webrtc/webrtc_client.h
     include/versus/output/output_session.h

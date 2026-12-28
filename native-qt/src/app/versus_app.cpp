@@ -1513,6 +1513,11 @@ void VersusApp::setMicrophoneMuted(bool muted) {
     }
 }
 
+void VersusApp::setPreviewSink(PreviewSink sink) {
+    std::lock_guard<std::mutex> lock(previewSinkMutex_);
+    previewSink_ = sink ? std::make_shared<const PreviewSink>(std::move(sink)) : nullptr;
+}
+
 void VersusApp::setLiveMicrophoneMap(const audio::InputMap &map) {
     {
         std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
@@ -8517,6 +8522,15 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     }
 #endif
     if (!sharedFrame) sharedFrame = std::make_shared<const video::CapturedFrame>(std::move(frame));
+    {
+        // Fork: the same frame, not a copy, goes to the on-screen preview.
+        std::shared_ptr<const PreviewSink> sink;
+        {
+            std::lock_guard<std::mutex> lock(previewSinkMutex_);
+            sink = previewSink_;
+        }
+        if (sink) (*sink)(sharedFrame);
+    }
     // Publish to the paced encode worker without encoding on the capture thread.
     {
         std::lock_guard<std::mutex> notifyLock(encodeNotifyMutex_);

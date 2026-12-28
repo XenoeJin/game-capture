@@ -1,6 +1,9 @@
 #include "versus/ui/main_window.h"
 
 #include "versus/ui/update_checker.h"
+#include "versus/ui/preview_surface.h"
+#include "versus/video/camera_capture.h"
+#include "versus/video/spout_capture.h"
 #include "versus/video/ffmpeg_bundle_policy.h"
 #include "versus/platform/capabilities.h"
 #if defined(__APPLE__) || defined(__linux__)
@@ -1072,6 +1075,64 @@ class InputRoutingPanel final : public QGroupBox {};
 class IdleAppAudioMonitor final : public QObject {};
 #endif
 
+// Fork: opens the selected source while the app is idle, only to feed the
+// preview. It has its own capture objects, apart from the stream's, and is
+// stopped before the stream opens the source.
+class IdlePreviewSource final {
+  public:
+    std::function<void(std::shared_ptr<const video::CapturedFrame>)> onFrame;
+
+    ~IdlePreviewSource() { stop(); }
+
+    const QString &key() const { return key_; }
+
+    bool start(const QString &key, const QString &mode, const std::string &id, int width, int height, int fps) {
+        stop();
+#ifdef _WIN32
+        const auto deliver = [this](video::CapturedFrame frame) {
+            if (onFrame) onFrame(std::make_shared<const video::CapturedFrame>(std::move(frame)));
+        };
+        bool started = false;
+        if (mode == "window") {
+            window_.setFrameCallback(deliver);
+            started = window_.startCapture(id, width, height, fps);
+        } else if (mode == "camera") {
+            camera_.setFrameCallback(deliver);
+            started = camera_.startCapture(id, width, height, fps);
+        } else if (mode == "spout") {
+            spout_.setFrameCallback(deliver);
+            started = spout_.startCapture(id, width, height, fps);
+        }
+        if (!started) {
+            stop();
+            return false;
+        }
+        key_ = key;
+        return true;
+#else
+        Q_UNUSED(key); Q_UNUSED(mode); Q_UNUSED(id); Q_UNUSED(width); Q_UNUSED(height); Q_UNUSED(fps);
+        return false;
+#endif
+    }
+
+    void stop() {
+#ifdef _WIN32
+        if (window_.isCapturing()) window_.stopCapture();
+        if (camera_.isCapturing()) camera_.stopCapture();
+        if (spout_.isCapturing()) spout_.stopCapture();
+#endif
+        key_.clear();
+    }
+
+  private:
+    QString key_;
+#ifdef _WIN32
+    video::WindowCapture window_;
+    video::CameraCapture camera_;
+    video::SpoutCapture spout_;
+#endif
+};
+
 void setSensitiveFieldVisible(QLineEdit *input, QPushButton *toggle, bool visible, const QString &label) {
     if (!input || !toggle) {
         return;
@@ -1569,7 +1630,10 @@ void MainWindow::showFirewallWarningIfNeeded() {
 MainWindow::~MainWindow() {
     if (core_) {
         core_->onRuntimeEvent(nullptr);
+        core_->setPreviewSink({});
     }
+    delete idlePreview_;
+    idlePreview_ = nullptr;
     if (!forceQuitRequested_ && startFuture_.isValid()) {
         startFuture_.waitForFinished();
     }
@@ -1796,6 +1860,7 @@ void MainWindow::loadPersistedSettings() {
     const bool microphoneSelected = includeMicrophoneCheck_->isChecked() || audioSourceSelect_->currentData().toString() == "default-microphone";
     refreshMicrophoneDevices(microphoneSelected ? settings.value("audio/microphoneDeviceId", "").toString() : QString("none"));
     microphoneMuteButton_->setChecked(settings.value("audio/microphoneMuted", false).toBool());
+    if (smoothPreviewCheck_) smoothPreviewCheck_->setChecked(settings.value("ui/livePreview", true).toBool());
     microphoneMuteButton_->setEnabled(microphoneDeviceSelect_->currentData().toString() != "none");
 
     if (remoteControlCheck_) {
@@ -1946,6 +2011,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("audio/communicationsOutputDeviceId", communicationsOutputSelect_ ? communicationsOutputSelect_->currentData().toString() : QString());
 #endif
     settings.setValue("audio/microphoneMuted", microphoneMuteButton_ && microphoneMuteButton_->isChecked());
+    settings.setValue("ui/livePreview", !smoothPreviewCheck_ || smoothPreviewCheck_->isChecked());
     settings.setValue("audio/includeMicrophone", includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false);
     settings.setValue("audio/microphoneDeviceId", microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString());
     settings.setValue("audio/primaryGainPercent", primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100);
@@ -2811,7 +2877,42 @@ void MainWindow::setupUI() {
     // size, so the preview could neither grow nor shrink with the window.
     previewLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     previewLabel_->setStyleSheet(QString("background-color: #05090d; border: none; border-radius: 6px; color: %1;").arg(COLOR_TEXT_DIM));
-    previewLayout->addWidget(previewLabel_, 1);
+    // Fork: the label (text, or a still of a window) and the graphics-card
+    // surface share the space; the surface shows whenever frames are arriving.
+    previewSurface_ = new PreviewSurface(this);
+    previewSurface_->setObjectName("previewSurface");
+    previewSurface_->setMinimumHeight(150);
+    previewSurface_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    previewStack_ = new QStackedLayout();
+    previewStack_->addWidget(previewLabel_);
+    previewStack_->addWidget(previewSurface_);
+    previewLayout->addLayout(previewStack_, 1);
+    auto *previewOptions = new QHBoxLayout();
+    smoothPreviewCheck_ = new QCheckBox("Live preview", this);
+    smoothPreviewCheck_->setObjectName("smoothPreviewCheck");
+    smoothPreviewCheck_->setChecked(true);
+    smoothPreviewCheck_->setToolTip("Shows the source moving at its full frame rate, before and during the stream. "
+                                    "Before going live this opens the source (a camera's light comes on). "
+                                    "Untick to save a little processor and graphics card time.");
+    previewRateLabel_ = new QLabel(this);
+    previewRateLabel_->setObjectName("previewRateLabel");
+    previewRateLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
+    previewOptions->addWidget(smoothPreviewCheck_);
+    previewOptions->addStretch();
+    previewOptions->addWidget(previewRateLabel_);
+    previewLayout->addLayout(previewOptions);
+    idlePreview_ = new IdlePreviewSource();
+    idlePreview_->onFrame = [surface = QPointer<PreviewSurface>(previewSurface_)](std::shared_ptr<const video::CapturedFrame> frame) {
+        // Capture thread. The surface outlives the source: it is deleted with the window, after idlePreview_.
+        if (auto *target = surface.data()) target->submit(std::move(frame));
+    };
+    connect(smoothPreviewCheck_, &QCheckBox::toggled, this, [this](bool) {
+        if (!loadingPersistedSettings_) savePersistedSettings();
+        updatePreviewSurface();
+    });
+    auto *previewSurfaceTimer = new QTimer(this);
+    connect(previewSurfaceTimer, &QTimer::timeout, this, &MainWindow::updatePreviewSurface);
+    previewSurfaceTimer->start(250);
 #ifdef __linux__
     windowPreviewButton_ = new QPushButton("Preview window", this);
     windowPreviewButton_->setObjectName("windowPreviewButton");
@@ -5163,6 +5264,8 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
     if (startInProgress_ || stopInProgress_ || startPending || stopPending) {
         return;
     }
+    // The stream opens the source itself: let go of it first (a camera can only be opened once).
+    if (!isLive_) stopIdlePreview();
 
     if (isLive_) {
         stopInProgress_ = true;
@@ -6603,6 +6706,74 @@ void MainWindow::updateIdleMeters() {
                      std::min(1.0f, std::sqrt(appRms * appRms + inputRms * inputRms)),
                      std::min(1.0f, appPeak + inputPeak));
 #endif
+}
+
+void MainWindow::stopIdlePreview() {
+    if (idlePreview_ && !idlePreview_->key().isEmpty()) {
+        idlePreview_->stop();
+        if (previewSurface_) previewSurface_->clear();
+    }
+}
+
+// Fork: runs four times a second. Decides whether the source should be open for
+// an idle preview, feeds the surface from the stream while live, and shows the
+// surface only while pictures are arriving.
+void MainWindow::updatePreviewSurface() {
+    if (!previewSurface_ || !previewStack_ || !smoothPreviewCheck_ || !core_ || !sourceModeSelect_) return;
+    const bool enabled = smoothPreviewCheck_->isChecked();
+    const bool busy = isLive_ || startInProgress_ || stopInProgress_;
+    // While live the stream's own frames are shown; nothing extra is opened.
+    static bool sinkSet = false;
+    const bool wantSink = enabled && busy;
+    if (wantSink != sinkSet) {
+        sinkSet = wantSink;
+        if (wantSink) {
+            core_->setPreviewSink([surface = QPointer<PreviewSurface>(previewSurface_)](
+                                      const std::shared_ptr<const video::CapturedFrame> &frame) {
+                if (auto *target = surface.data()) target->submit(frame);
+            });
+        } else {
+            core_->setPreviewSink({});
+        }
+    }
+    const QString mode = sourceModeSelect_->currentData().toString();
+    const auto *tabs = findChild<QTabWidget *>("mainTabs");
+    const bool onScreen = isVisible() && !isMinimized() && (!tabs || tabs->currentIndex() == 0);
+    const bool previewable = mode == "window" || mode == "camera" || mode == "spout";
+    const bool wantIdle = enabled && !busy && onScreen && previewable && !selectedWindowId_.isEmpty() &&
+                          !(audioOnlyCheck_ && audioOnlyCheck_->isChecked()) && platform::capabilities().canCapture();
+    if (!wantIdle) {
+        stopIdlePreview();
+    } else {
+        const bool camera = mode == "camera";
+        const QString size = camera && cameraResolutionSelect_ ? cameraResolutionSelect_->currentData().toString()
+                                                               : resolutionSelect_->currentData().toString();
+        const int fps = camera && cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : fpsSelect_->currentData().toInt();
+        const QStringList parts = size.split('x');
+        const int width = parts.size() == 2 ? parts[0].toInt() : 1920;
+        const int height = parts.size() == 2 ? parts[1].toInt() : 1080;
+        const QString key = QString("%1|%2|%3|%4").arg(mode, selectedWindowId_, size).arg(fps);
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const bool recentlyFailed = key == idlePreviewFailedKey_ && nowMs - idlePreviewFailedAtMs_ < 5000;
+        if (idlePreview_ && idlePreview_->key() != key && !recentlyFailed) {
+            stopIdlePreview();
+            if (!idlePreview_->start(key, mode, selectedWindowId_.toStdString(), width > 0 ? width : 1920,
+                                     height > 0 ? height : 1080, fps > 0 ? fps : 30)) {
+                idlePreviewFailedKey_ = key;
+                idlePreviewFailedAtMs_ = nowMs;
+            }
+        }
+    }
+    const bool showSurface = enabled && previewSurface_->hasRecentPicture();
+    QWidget *wanted = showSurface ? static_cast<QWidget *>(previewSurface_) : static_cast<QWidget *>(previewLabel_);
+    if (previewStack_->currentWidget() != wanted) previewStack_->setCurrentWidget(wanted);
+    const double shownFps = previewSurface_->presentedFps();
+    const QString rate = showSurface && shownFps > 0 ? QString("%1 fps").arg(shownFps, 0, 'f', 0) : QString();
+    if (previewRateLabel_->text() != rate) previewRateLabel_->setText(rate);
+    previewSurface_->setAccessibleDescription(showSurface
+        ? QString("%1 pictures per second, %2 ms of work per picture")
+              .arg(shownFps, 0, 'f', 1).arg(previewSurface_->renderMsPerFrame(), 0, 'f', 2)
+        : QString());
 }
 
 void MainWindow::refreshInputRoutingPanel() {

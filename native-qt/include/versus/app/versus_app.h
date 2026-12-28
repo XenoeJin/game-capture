@@ -237,6 +237,10 @@ class VersusApp {
 #endif
     void setIncludeMicrophone(bool enabled);
     void setMicrophoneMuted(bool muted);
+    // Fork: every captured frame is also handed to this, on the capture thread, for the
+    // on-screen preview. It must return quickly. Pass an empty function to stop.
+    using PreviewSink = std::function<void(const std::shared_ptr<const video::CapturedFrame> &)>;
+    void setPreviewSink(PreviewSink sink);
     void muteBroadcast(bool muted);
     void setMicrophoneDeviceId(const std::string &deviceId, std::optional<audio::InputMap> map = std::nullopt);
     // Fork: change which device inputs are sent while live. Only has an effect when the
@@ -1000,6 +1004,8 @@ class VersusApp {
     std::string microphoneDeviceId_;
     std::optional<audio::InputMap> microphoneMap_;
     std::mutex liveMicrophoneMapMutex_;
+    std::mutex previewSinkMutex_;
+    std::shared_ptr<const PreviewSink> previewSink_;
     audio::InputMap liveMicrophoneMap_{};
     std::array<std::atomic<float>, kInputPeakSlots> inputChannelPeaks_{};
     std::atomic<uint32_t> inputChannelCount_{0};
