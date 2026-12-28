@@ -3133,7 +3133,7 @@ void MainWindow::setupUI() {
 #else
         audioSourceSelect_->addItem(platform::capabilities().communicationsAudioCapture ? "All system sound" : "System audio (all apps)", QVariant("default-output"));
         if (platform::capabilities().communicationsAudioCapture)
-            audioSourceSelect_->addItem("Voice chat output (communications device)", QVariant("communications-output"));
+            audioSourceSelect_->addItem("Default communications device", QVariant("communications-output"));
 #endif
         if (platform::capabilities().microphoneCapture)
             audioSourceSelect_->addItem("Selected microphone/input", QVariant("default-microphone"));
