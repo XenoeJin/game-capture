@@ -1,0 +1,156 @@
+# Fork changes
+
+This is a private, unofficial fork of [Game Capture](https://github.com/steveseguin/game-capture)
+(AGPL-3.0), based on the tag `v0.2.71` (`cd5397d`). This file records what the fork changes, why,
+how each change was tested, and whether it could be offered to the original project.
+
+Nothing in this fork has been pushed or submitted anywhere.
+
+## How the history is organised
+
+The branch `fork/main` holds one commit per purpose on top of `v0.2.71`, in the order of the table
+below. Each commit builds on its own. Commits 1 to 5 touch only the engine and do not depend on the
+fork's user interface, so each can be lifted out separately.
+
+`backup/ui-redesign-13-commits` is the original working history (13 commits in the order the work
+happened). It ends in exactly the same files as the first version of `fork/main`.
+
+| # | Commit title | Kind | Offer upstream? |
+|---|---|---|---|
+| 1 | Fix crash on repeated go-live with the NVIDIA H.264 MFT | Bug fix | Yes, best candidate |
+| 2 | Cameras: support DirectShow-only cameras and list each camera's own modes | Bug fix + feature | Yes, after the gaps below |
+| 3 | Audio: apply the per-device input map in stereo and mono as well | Feature | Yes |
+| 4 | Window list: leave out the app's own windows | Small fix | Yes |
+| 5 | Metrics: track whether the captured picture is still changing | Feature (engine half) | Yes, with a small display change |
+| 6 | Fork only: separate settings, data folder and window title | Fork identity | No |
+| 7 | One instance per user; a second launch brings the window back | Feature | Possibly, needs renaming |
+| 8 | User interface: tabbed layout, audio mixer and routing panel, presets, clearer statistics | Redesign | Not as one piece; see below |
+
+## The changes
+
+### 1. NVIDIA H.264 crash on repeated go-live
+
+- **Problem:** with the encoder on Auto, going live a second time often crashed the app.
+  Baseline: 7 crashes in 16 go-live cycles.
+- **Cause:** the warm-up encoder was released while NVIDIA's Media Foundation transform still had
+  work queued on a work-queue thread, which then wrote into freed memory. The crash dump shows a
+  write to address 0x24 from `nvEncMFTH264x.dll+0x1DD66`, called through `mfplat.dll`.
+- **Change:** shut-down NVIDIA transforms are kept alive for a short time and released later.
+- **Files:** `native-qt/src/video/video_encoder.cpp`
+- **Tested:** 41 go-live cycles on the StreamPC and 10 on a laptop, no crash.
+- **Upstream:** suitable as it stands. About 30 lines, self-contained.
+
+### 2. DirectShow-only cameras and camera modes
+
+- **Problem:** OBS Virtual Camera and vMix Video did not appear as cameras, because they register
+  only with DirectShow and the app looked only at Media Foundation. Camera size and frame rate were
+  chosen from a fixed list the camera might not support.
+- **Change:** DirectShow-only cameras are listed (id prefix `dshow:`) and captured through a
+  DirectShow graph: NV12 converted to BGRA (BT.709, limited range), RGB32 as fallback. The graph
+  runs without a reference clock, so every frame is delivered when it arrives; with a clock the
+  frames were held back and the picture froze. `CameraCapture::getModes` returns the sizes and
+  frame rates a camera offers, for both kinds of camera.
+- **Files:** `native-qt/src/video/camera_capture.cpp`, `include/versus/video/camera_capture.h`,
+  and `listCameraModes` in `versus_app.cpp/.h`
+- **Tested:** OBS Virtual Camera at 1080p60 on two PCs; 8,999 frames in a row each different at the
+  viewer; same behaviour as Spout under packet loss.
+- **Gaps before offering upstream:** a vMix camera while vMix is running is untested; Linux and
+  macOS builds are untested and may need a `getModes` stub.
+
+### 3. Input map in stereo and mono
+
+- **Problem:** choosing which inputs of an audio interface are sent only worked in six-channel mode.
+- **Change:** the explicit input map is also applied for stereo and mono.
+- **Files:** `native-qt/src/audio/audio_format_converter.cpp/.h`, one block in `versus_app.cpp`
+- **Tested:** tones through a virtual cable: swap, one side silent, mono, automatic. A real
+  multi-input interface has not been tested.
+- **Upstream:** suitable. The original app needs a way to set the map in stereo for it to be
+  visible; the fork's routing panel (part of commit 8) does that.
+
+### 4. Own windows left out of the window list
+
+- **Files:** `native-qt/src/video/window_capture.cpp` (4 lines)
+- **Upstream:** suitable.
+
+### 5. Picture-still-changing metric
+
+- **Problem:** a frozen source still reports a full frame rate. This hid a real fault during the
+  fork's own testing.
+- **Change:** a sparse signature of each captured frame gives the count of pictures that differ
+  from the one before and the time since the last change (`StreamMetrics::videoPicturesChanged`,
+  `secondsSincePictureChange`).
+- **Files:** `versus_app.cpp/.h`
+- **Display (in commit 8):** Statistics shows "N new" pictures per second and "Picture unchanged
+  for N s" after 5 seconds; the bottom bar shows the same warning. `stats_panel.cpp/.h` and two
+  blocks in `main_window.cpp`.
+- **Tested:** still and moving scenes on two PCs; a viewer comparing frames agreed.
+- **Limit:** the app cannot tell a still image from a stuck source, so the wording says so.
+- **Upstream:** suitable together with the `stats_panel` part, which is small and separate.
+
+### 6. Fork identity (not for upstream)
+
+Settings in `HKCU\Software\VDO.Ninja\Game Capture Fork`, data in `%LOCALAPPDATA%\GameCaptureFork`,
+window title "Game Capture Fork (unofficial build)". This is what lets the fork run beside an
+installed Game Capture without sharing settings, logs or crash reports.
+
+### 7. Single instance
+
+- **Change:** a second launch signals the running copy to show its window (also from the tray) and
+  exits. Skipped for headless, temporary-settings, settings-directory and local-control runs.
+- **Files:** `native-qt/src/main.cpp`
+- **Upstream:** the pipe name contains "GameCaptureFork" and would need renaming.
+
+### 8. User interface
+
+One commit, almost all in `native-qt/src/ui/main_window.cpp`. It was written as a redesign and its
+parts overlap in that file, so they are not separate commits. To offer any part upstream it would
+have to be re-applied by hand on the original layout. The parts:
+
+| Part | What it does | Could stand alone upstream? |
+|---|---|---|
+| Tabs and bottom bar | Stream, Video, Audio, Network, Statistics tabs; fixed bar with status, summary, meter, Go Live | No, it is the redesign itself |
+| Paste a VDO.Ninja link | Fills stream ID, room, password and label from a pasted link | Yes |
+| Presets | "Bridge 1080p60 stereo" and "six channels" buttons | No, specific to this set-up |
+| Audio mixer rows | Computer sound, Microphone / input and Mix rows with meters; meters run while idle | Partly (idle meters) |
+| Device inputs panel | Picks which interface inputs feed each sent channel, with a level per input | Yes, with change 3 |
+| Six per-channel meters | Shown while live in six-channel mode, refreshed about 8 times a second | Yes |
+| Camera size and rate | Lists the camera's own modes; re-read on focus and Refresh; warning below 640x360 | Yes, with change 2 |
+| Close prompt | Closing the window asks: Quit, Keep running in tray, Cancel | Yes |
+| Spout re-select | The last Spout sender is selected again when it reappears | Yes |
+| Statistics | Problem lines coloured; captured rate for Spout; frozen-picture display | Yes |
+| Wording | "Application window", Computer sound choices, old "microphone as computer sound" value turned off | Mostly taste |
+| Small fixes | Mouse wheel no longer changes a focused number box after a tab switch; greyed routing rows show the normal order; stereo preset turns RED back on | Yes where the original has the same control |
+
+## Known gaps
+
+- vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.
+- A real multi-input audio interface.
+- Long streams; picture/sound sync; colour accuracy.
+- The project's own automated tests have not been run against the fork.
+- Linux and macOS builds.
+
+## Working on the fork
+
+**Adding a change**
+
+1. One purpose per commit. Say in the commit message what was wrong, what changed and how it was
+   tested in the running app (the original project's `AGENTS.md` asks for real application testing
+   to be described separately from builds).
+2. Keep engine fixes out of `main_window.cpp` where possible, so they stay liftable.
+3. Add or update the entry in this file in the same commit.
+
+**Moving to a new official version**
+
+1. `git fetch origin --tags` (reading only).
+2. `git rebase --onto <new tag> v0.2.71 fork/main` on a copy of the branch.
+3. Anything the developer has already fixed will conflict or become empty; drop that commit and
+   note it here.
+4. Build, then repeat the checks listed under each change.
+
+**Offering a change to the original project**
+
+`CONTRIBUTING.md` asks for a feature branch per change, tests where practical, a description of the
+problem, the change and how it was validated, and a signed contributor licence agreement (`CLA.md`).
+The agreement grants the maintainer broad, irrevocable rights to the contribution, including
+relicensing; read it before signing. A pull request needs a GitHub fork under your own account.
+A bug report with the evidence is a lighter first step for change 1.
