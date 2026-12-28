@@ -1513,6 +1513,20 @@ void VersusApp::setMicrophoneMuted(bool muted) {
     }
 }
 
+void VersusApp::setLiveMicrophoneMap(const audio::InputMap &map) {
+    {
+        std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
+        liveMicrophoneMap_ = map;
+    }
+    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+    if (microphoneMap_) microphoneMap_ = map; // a reconnect keeps the new choice
+}
+
+uint32_t VersusApp::takeInputChannelPeaks(std::array<float, kInputPeakSlots> &peaks) {
+    for (size_t i = 0; i < peaks.size(); ++i) peaks[i] = inputChannelPeaks_[i].exchange(0.0f, std::memory_order_relaxed);
+    return inputChannelCount_.load(std::memory_order_relaxed);
+}
+
 void VersusApp::setMicrophoneDeviceId(const std::string &deviceId, std::optional<audio::InputMap> map) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
     microphoneDeviceId_ = deviceId == "none" ? std::string() : deviceId;
@@ -3244,10 +3258,32 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         // picks the device inputs to send instead of mixing all of them.
         const int routedOutputs = audioOutputChannels_.load();
         const auto map = lifecycleState.microphoneMap;
+        if (map) {
+            std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
+            liveMicrophoneMap_ = *map;
+        }
+        inputChannelCount_.store(0, std::memory_order_relaxed);
         const auto gatedCallback = [this, callback, map, routedOutputs](audio::StreamChunk &&chunk) {
+            // Fork: per-input peaks before routing, for the routing panel's meters while live.
+            if (chunk.channels) {
+                const size_t tracked = std::min<size_t>(chunk.channels, kInputPeakSlots);
+                std::array<float, kInputPeakSlots> peaks{};
+                for (size_t i = 0; i + chunk.channels <= chunk.samples.size(); i += chunk.channels)
+                    for (size_t ch = 0; ch < tracked; ++ch) peaks[ch] = std::max(peaks[ch], std::abs(chunk.samples[i + ch]));
+                for (size_t ch = 0; ch < tracked; ++ch)
+                    if (peaks[ch] > inputChannelPeaks_[ch].load(std::memory_order_relaxed))
+                        inputChannelPeaks_[ch].store(peaks[ch], std::memory_order_relaxed);
+                inputChannelCount_.store(chunk.channels, std::memory_order_relaxed);
+            }
             if (map) {
-                if (routedOutputs == 6) audio::routeInputChannels(chunk, *map);
-                else audio::routeInputChannels(chunk, *map, routedOutputs == 1 ? 1 : 2);
+                // The map can be changed while live; the number of sent channels cannot.
+                audio::InputMap live;
+                {
+                    std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
+                    live = liveMicrophoneMap_;
+                }
+                if (routedOutputs == 6) audio::routeInputChannels(chunk, live);
+                else audio::routeInputChannels(chunk, live, routedOutputs == 1 ? 1 : 2);
             }
             if (microphoneMuted_.load(std::memory_order_relaxed))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);

@@ -59,6 +59,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
+#include <QRadioButton>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
@@ -572,7 +573,7 @@ class InputRoutingPanel final : public QGroupBox {
     // Level of the inputs being sent, for the microphone / input row's meter.
     std::function<void(float rms, float peak)> onLevel;
 
-    explicit InputRoutingPanel(QWidget *parent) : QGroupBox("Device inputs", parent) {
+    explicit InputRoutingPanel(QWidget *parent) : QGroupBox("Input routing", parent) {
         setObjectName("inputRoutingPanel");
         const QString dim = QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM);
         auto *grid = new QGridLayout(this);
@@ -582,16 +583,33 @@ class InputRoutingPanel final : public QGroupBox {
         deviceLabel_->setTextFormat(Qt::PlainText);
         deviceLabel_->setWordWrap(true);
         grid->addWidget(deviceLabel_, 0, 0, 1, 3);
-        customCheck_ = new QCheckBox("Choose which device inputs are sent", this);
+        // The stored state stays a hidden checkbox; the two choices drive it.
+        customCheck_ = new QCheckBox("Custom input routing", this);
         customCheck_->setObjectName("inputRoutingCustomCheck");
-        grid->addWidget(customCheck_, 1, 0, 1, 3);
+        customCheck_->hide();
+        auto *modeRow = new QHBoxLayout();
+        modeRow->setSpacing(18);
+        automaticRadio_ = new QRadioButton("Automatic", this);
+        automaticRadio_->setObjectName("inputRoutingAutomatic");
+        automaticRadio_->setAccessibleName("Input routing: Automatic");
+        customRadio_ = new QRadioButton("Custom", this);
+        customRadio_->setObjectName("inputRoutingCustom");
+        customRadio_->setAccessibleName("Input routing: Custom");
+        automaticRadio_->setChecked(true);
+        modeRow->addWidget(automaticRadio_);
+        modeRow->addWidget(customRadio_);
+        modeRow->addStretch();
+        grid->addLayout(modeRow, 1, 0, 1, 3);
+        connect(customRadio_, &QRadioButton::toggled, this, [this](bool custom) {
+            if (customCheck_->isChecked() != custom) customCheck_->setChecked(custom);
+        });
         note_ = new QLabel(this);
         note_->setWordWrap(true);
         note_->setStyleSheet(dim);
         grid->addWidget(note_, 2, 0, 1, 3);
         int column = 0;
-        for (const char *heading : {"Sent as", "Device input", "Input level"}) {
-            auto *label = new QLabel(heading, this);
+        for (const char *heading : {"Channel", "Device input", "Level"}) {
+            auto *label = headings_[column] = new QLabel(heading, this);
             label->setStyleSheet(dim);
             grid->addWidget(label, 3, column++);
         }
@@ -629,7 +647,12 @@ class InputRoutingPanel final : public QGroupBox {
         grid->addWidget(status_, 10, 0, 1, 3);
 
         connect(customCheck_, &QCheckBox::toggled, this, [this](bool custom) {
-            // Unticked means the normal order is sent, so the greyed rows show that, not an earlier choice.
+            {
+                const QSignalBlocker blockAutomatic(automaticRadio_), blockCustom(customRadio_);
+                customRadio_->setChecked(custom);
+                automaticRadio_->setChecked(!custom);
+            }
+            // Automatic means the normal order is sent, so the rows show that, not an earlier choice.
             if (!custom && !loading_)
                 for (int i = 0; i < 6; ++i) populate(inputs_[i], i + 1);
             updateRows();
@@ -674,12 +697,34 @@ class InputRoutingPanel final : public QGroupBox {
 
     void noteSaved(const QString &routes) { routes_ = routes; }
 
-    void setLocked(bool locked) {
-        if (locked) stopMonitoring();
-        setEnabled(!locked);
-        // The stream has the device while live, so the per-input bars rest.
-        if (locked) status_->setText("Live: the level shows on the Microphone / input row above.");
-        else if (!monitorButton_->isChecked()) status_->setText({});
+    // While live the stream has the device: this panel stops its own monitoring and is
+    // fed levels by the stream. Rows can still be changed; Automatic/Custom cannot,
+    // because that changes how many channels the device hands to the encoder.
+    void setLive(bool live) {
+        if (live == live_) return;
+        live_ = live;
+        if (live) stopMonitoring();
+        const QString locked = live ? QString("Stop the stream to switch between Automatic and Custom.") : QString();
+        automaticRadio_->setEnabled(!live);
+        customRadio_->setEnabled(!live);
+        automaticRadio_->setToolTip(locked);
+        customRadio_->setToolTip(locked);
+        for (auto *meter : levels_) meter->setValue(0);
+        status_->setText(live ? (customCheck_->isChecked()
+                ? QString("Live: changing a row takes effect straight away.")
+                : outputs_ == 6 ? QString("Live.") : QString("Live: the level shows on the Microphone / input row above."))
+            : QString());
+    }
+
+    // Levels of the device's inputs from the running stream.
+    void showLiveLevels(const std::array<float, 64> &peaks, uint32_t channels) {
+        if (!live_) return;
+        const bool custom = customCheck_->isChecked();
+        for (int i = 0; i < outputs_; ++i) {
+            const int ch = custom ? inputs_[i]->currentData().toInt() : i + 1;
+            const float peak = ch > 0 && ch <= int(std::min<uint32_t>(channels, 64)) ? peaks[ch - 1] : 0.0f;
+            levels_[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+        }
     }
 
     void stopMonitoring() {
@@ -693,7 +738,7 @@ class InputRoutingPanel final : public QGroupBox {
             stopMonitoring();
             return;
         }
-        if (monitorButton_->isChecked() || deviceId_ == "none" || !isEnabled()) return;
+        if (monitorButton_->isChecked() || deviceId_ == "none" || live_) return;
         if (failed_ && failedAt_.elapsed() < 5000) return;
         failed_ = false;
         monitorButton_->setChecked(true);
@@ -721,7 +766,8 @@ class InputRoutingPanel final : public QGroupBox {
     void updateRows() {
         const bool custom = customCheck_->isChecked();
         for (int i = 0; i < 6; ++i) {
-            const bool visible = i < outputs_;
+            // Automatic shows rows only in six-channel mode, where "inputs 1 to 6" is exactly what is sent.
+            const bool visible = i < outputs_ && (custom || outputs_ == 6);
             rowLabels_[i]->setText(outputs_ == 1 ? QString("Mono")
                 : outputs_ == 2 ? QString(i == 0 ? "Left" : "Right")
                 : QString("Channel %1").arg(i + 1));
@@ -732,11 +778,21 @@ class InputRoutingPanel final : public QGroupBox {
             inputs_[i]->setEnabled(custom);
             levels_[i]->setVisible(visible);
         }
+        for (auto *heading : headings_) heading->setVisible(custom || outputs_ == 6);
+        const QString target = outputs_ == 1 ? QString("mono") : QString("stereo");
         note_->setText(custom
-            ? QString("Each row sends exactly the device input you pick. None, or an input the device does not have, is silent.")
+            ? QString("Each channel sends exactly the device input you pick. None, or an input the device does not have, is silent.")
             : outputs_ == 6
-                ? QString("Automatic: the first six device inputs are sent.")
-                : QString("Automatic: the device's own layout is used. A multi-input interface has all its inputs mixed together in stereo and mono."));
+                ? QString("The device's first six inputs are sent as channels 1 to 6.")
+            : knownChannels_ > 2
+                ? QString("All %1 inputs of this device are mixed together into %2. Choose Custom to pick which inputs are sent.")
+                      .arg(knownChannels_).arg(target)
+            : knownChannels_ == 2
+                ? (outputs_ == 1 ? QString("Inputs 1 and 2 are mixed into mono.")
+                                 : QString("Input 1 is sent as left and input 2 as right."))
+            : knownChannels_ == 1
+                ? QString("The device's one input is sent%1.").arg(outputs_ == 1 ? "" : " on both sides")
+                : QString("The device's own layout is used. Choose Custom to pick which inputs are sent."));
     }
 
     void setMonitoring(bool on) {
@@ -862,6 +918,10 @@ class InputRoutingPanel final : public QGroupBox {
     QLabel *note_ = nullptr;
     QLabel *status_ = nullptr;
     QCheckBox *customCheck_ = nullptr;
+    QRadioButton *automaticRadio_ = nullptr;
+    QRadioButton *customRadio_ = nullptr;
+    std::array<QLabel *, 3> headings_{};
+    bool live_ = false;
     QPushButton *monitorButton_ = nullptr;
     std::array<QLabel *, 6> rowLabels_{};
     std::array<QComboBox *, 6> inputs_{};
@@ -2368,6 +2428,9 @@ void MainWindow::setupUI() {
         else inputRoutes_.insert(id, routes);
         inputRoutingPanel_->noteSaved(routes);
         savePersistedSettings();
+        // While live, a changed row is applied to the running stream.
+        if (isLive_ && core_ && !routes.isEmpty())
+            if (const auto map = audio::parseInputMap(routes.toStdString())) core_->setLiveMicrophoneMap(*map);
     };
     inputRoutingPanel_->onLevel = [this](float rms, float peak) {
         idleMicRms_ = rms;
@@ -6405,6 +6468,11 @@ void MainWindow::updateIdleMeters() {
                                      liveMode == "communications-output";
             const bool additional = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
             updateAudioMeter(audioMeter_, audioLevelLabel_, core_->getAudioLevelRms(), core_->getAudioPeak());
+            if (inputRoutingPanel_ && inputRoutingPanel_->isVisible()) {
+                std::array<float, 64> inputPeaks{};
+                const uint32_t inputCount = core_->takeInputChannelPeaks(inputPeaks);
+                inputRoutingPanel_->showLiveLevels(inputPeaks, inputCount);
+            }
             // The six per-channel meters too, so a short sound on one channel is not missed.
             if (channelMeterRow_ && channelMeterRow_->isVisible()) {
                 for (size_t i = 0; i < channelMeters_.size(); ++i) {
@@ -7103,7 +7171,7 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
 
 void MainWindow::setConfigControlsEnabled(bool enabled) {
 #ifdef _WIN32
-    if (inputRoutingPanel_) inputRoutingPanel_->setLocked(!enabled);
+    if (inputRoutingPanel_) inputRoutingPanel_->setLive(!enabled);
 #endif
 #ifdef __linux__
     const bool captureEditable = enabled && !(core_ && core_->hasWindowPreview());

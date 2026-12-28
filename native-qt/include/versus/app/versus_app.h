@@ -239,6 +239,13 @@ class VersusApp {
     void setMicrophoneMuted(bool muted);
     void muteBroadcast(bool muted);
     void setMicrophoneDeviceId(const std::string &deviceId, std::optional<audio::InputMap> map = std::nullopt);
+    // Fork: change which device inputs are sent while live. Only has an effect when the
+    // stream was started with an input map; the number of sent channels does not change.
+    void setLiveMicrophoneMap(const audio::InputMap &map);
+    // Fork: peak of each device input since the last call, before routing, and the number
+    // of inputs the device delivers (0 when no input is running).
+    static constexpr size_t kInputPeakSlots = 64;
+    uint32_t takeInputChannelPeaks(std::array<float, kInputPeakSlots> &peaks);
     void setAudioMixConfig(float primaryGain, float additionalGain, bool limiterEnabled);
     // Configure the next capture session. Remote overrides never replace this baseline.
     bool setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm = false, bool red = false);
@@ -992,6 +999,10 @@ class VersusApp {
     bool includeMicrophone_ = false;
     std::string microphoneDeviceId_;
     std::optional<audio::InputMap> microphoneMap_;
+    std::mutex liveMicrophoneMapMutex_;
+    audio::InputMap liveMicrophoneMap_{};
+    std::array<std::atomic<float>, kInputPeakSlots> inputChannelPeaks_{};
+    std::atomic<uint32_t> inputChannelCount_{0};
 #if defined(__linux__) || defined(_WIN32)
     // Protected by lifecycleStateMutex_; retain each failed input independently
     // until recovery or the end of the capture session.
