@@ -196,6 +196,7 @@ class VersusApp {
     void setSyphonPremultiplied(bool enabled) { syphonPremultiplied_.store(enabled); }
 #endif
     std::vector<versus::video::WindowInfo> listCameras();
+    std::vector<versus::video::CameraMode> listCameraModes(const std::string &cameraId);
     std::vector<versus::audio::AudioDeviceInfo> listAudioInputDevices();
     std::string lastCaptureError() const;
     bool startCapture(const std::string &windowId);

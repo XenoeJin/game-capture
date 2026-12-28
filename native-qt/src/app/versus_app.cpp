@@ -851,6 +851,10 @@ std::vector<versus::video::WindowInfo> VersusApp::listCameras() {
     return cameraCapture_.getCameras();
 }
 
+std::vector<versus::video::CameraMode> VersusApp::listCameraModes(const std::string &cameraId) {
+    return cameraCapture_.getModes(cameraId);
+}
+
 std::vector<versus::audio::AudioDeviceInfo> VersusApp::listAudioInputDevices() {
     return audioCapture_.GetInputDevices();
 }

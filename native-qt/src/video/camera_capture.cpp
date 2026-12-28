@@ -28,6 +28,9 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
+// Fork: DirectShow, for cameras that Media Foundation does not list (OBS Virtual Camera).
+#include <dshow.h>
+#pragma comment(lib, "strmiids.lib")
 #endif
 
 namespace versus::video {
@@ -417,6 +420,297 @@ int64_t steadyTimestamp100ns() {
            100;
 }
 
+// ---- Fork: DirectShow-only cameras ----------------------------------------
+// Media Foundation enumerates kernel-streaming and MF virtual cameras only.
+// Software DirectShow sources such as OBS Virtual Camera are missing from it,
+// so they are listed and captured through DirectShow instead.
+
+constexpr char kDirectShowIdPrefix[] = "dshow:";
+
+// qedit.h is no longer part of the Windows SDK; these are its definitions.
+const CLSID kClsidSampleGrabber = {0xC1F400A0, 0x3F08, 0x11d3, {0x9F, 0x0B, 0x00, 0x60, 0x08, 0x03, 0x9E, 0x37}};
+const CLSID kClsidNullRenderer = {0xC1F400A4, 0x3F08, 0x11d3, {0x9F, 0x0B, 0x00, 0x60, 0x08, 0x03, 0x9E, 0x37}};
+
+MIDL_INTERFACE("0579154A-2B53-4994-B0D0-E773148EFF85")
+ISampleGrabberCB : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SampleCB(double sampleTime, IMediaSample *sample) = 0;
+    virtual HRESULT STDMETHODCALLTYPE BufferCB(double sampleTime, BYTE *buffer, long length) = 0;
+};
+
+MIDL_INTERFACE("6B652FFF-11FE-4fce-92AD-0266B5D7C78F")
+ISampleGrabber : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetOneShot(BOOL oneShot) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetMediaType(const AM_MEDIA_TYPE *type) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetConnectedMediaType(AM_MEDIA_TYPE *type) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetBufferSamples(BOOL buffer) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentBuffer(long *size, long *buffer) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentSample(IMediaSample **sample) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCallback(ISampleGrabberCB *callback, long whichMethod) = 0;
+};
+
+void freeMediaTypeContents(AM_MEDIA_TYPE &type) {
+    if (type.cbFormat) CoTaskMemFree(type.pbFormat);
+    if (type.pUnk) type.pUnk->Release();
+    type.cbFormat = 0;
+    type.pbFormat = nullptr;
+    type.pUnk = nullptr;
+}
+
+struct DirectShowCamera {
+    std::string name;
+    std::string displayName; // moniker display name, used to open it again
+};
+
+// Software video inputs only: entries with a device path are hardware (or MF
+// virtual) cameras that Media Foundation already lists.
+std::vector<DirectShowCamera> enumerateDirectShowOnlyCameras() {
+    std::vector<DirectShowCamera> cameras;
+    ComPtr<ICreateDevEnum> deviceEnum;
+    HRESULT hr = CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&deviceEnum));
+    if (FAILED(hr)) {
+        spdlog::warn("[CameraCapture] DirectShow device enumerator unavailable ({})", hresultText(hr));
+        return cameras;
+    }
+    ComPtr<IEnumMoniker> monikers;
+    hr = deviceEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &monikers, 0);
+    if (hr != S_OK || !monikers) {
+        spdlog::debug("[CameraCapture] No DirectShow video inputs ({})", hresultText(hr));
+        return cameras;
+    }
+    for (;;) {
+        ComPtr<IMoniker> moniker;
+        if (monikers->Next(1, &moniker, nullptr) != S_OK) break;
+        ComPtr<IPropertyBag> bag;
+        if (FAILED(moniker->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag)))) continue;
+        VARIANT path;
+        VariantInit(&path);
+        const bool hasDevicePath = SUCCEEDED(bag->Read(L"DevicePath", &path, nullptr)) &&
+                                   path.vt == VT_BSTR && path.bstrVal && *path.bstrVal;
+        VariantClear(&path);
+        VARIANT name;
+        VariantInit(&name);
+        std::string friendly;
+        if (SUCCEEDED(bag->Read(L"FriendlyName", &name, nullptr)) && name.vt == VT_BSTR)
+            friendly = wideToUtf8(name.bstrVal);
+        VariantClear(&name);
+        spdlog::debug("[CameraCapture] DirectShow video input '{}' devicePath={}", friendly, hasDevicePath);
+        if (hasDevicePath) continue;
+        LPOLESTR display = nullptr;
+        ComPtr<IBindCtx> bindContext;
+        HRESULT displayHr = CreateBindCtx(0, &bindContext);
+        if (SUCCEEDED(displayHr)) displayHr = moniker->GetDisplayName(bindContext.Get(), nullptr, &display);
+        if (FAILED(displayHr) || !display) {
+            spdlog::warn("[CameraCapture] DirectShow video input '{}' has no usable name ({})",
+                         friendly, hresultText(displayHr));
+            continue;
+        }
+        DirectShowCamera camera;
+        camera.name = friendly.empty() ? std::string("Camera") : friendly;
+        camera.displayName = wideToUtf8(display);
+        CoTaskMemFree(display);
+        if (!camera.displayName.empty()) cameras.push_back(std::move(camera));
+    }
+    return cameras;
+}
+
+// Receives frames on DirectShow's streaming thread and hands the newest one to
+// the capture thread.
+class DirectShowFrameSink final : public ISampleGrabberCB {
+  public:
+    DirectShowFrameSink(int width, int height, bool bottomUp, bool nv12)
+        : width_(width), height_(height), bottomUp_(bottomUp), nv12_(nv12) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void **object) override {
+        if (!object) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(ISampleGrabberCB)) {
+            *object = static_cast<ISampleGrabberCB *>(this);
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    // Lives on the capture thread's stack for the whole run of the graph.
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP SampleCB(double, IMediaSample *) override { return S_OK; }
+
+    STDMETHODIMP BufferCB(double, BYTE *buffer, long length) override {
+        callbacks_.fetch_add(1, std::memory_order_relaxed);
+        lastLength_.store(length, std::memory_order_relaxed);
+        const size_t stride = static_cast<size_t>(width_) * 4;
+        const size_t needed = stride * static_cast<size_t>(height_);
+        if (nv12_) return deliverNv12(buffer, length);
+        if (!buffer || length < 0 || static_cast<size_t>(length) < needed) return S_OK;
+        CapturedFrame frame;
+        frame.width = width_;
+        frame.height = height_;
+        frame.stride = static_cast<int>(stride);
+        frame.timestamp = steadyTimestamp100ns();
+        frame.format = CapturedFrame::Format::BGRA;
+        frame.data.resize(needed);
+        for (int y = 0; y < height_; ++y) {
+            const int sourceRow = bottomUp_ ? height_ - 1 - y : y;
+            std::memcpy(frame.data.data() + static_cast<size_t>(y) * stride,
+                        buffer + static_cast<size_t>(sourceRow) * stride, stride);
+        }
+        // RGB32 leaves the fourth byte undefined; the pipeline treats it as alpha.
+        for (size_t i = 3; i < needed; i += 4) frame.data[i] = 0xFF;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            latest_ = std::move(frame);
+            hasFrame_ = true;
+        }
+        ready_.notify_one();
+        return S_OK;
+    }
+
+    bool wait(CapturedFrame &frame, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!ready_.wait_for(lock, timeout, [this] { return hasFrame_; })) return false;
+        frame = std::move(latest_);
+        hasFrame_ = false;
+        return true;
+    }
+
+    // NV12 (what OBS Virtual Camera sends) to BGRA, BT.709 limited range.
+    HRESULT deliverNv12(const BYTE *buffer, long length) {
+        const size_t w = static_cast<size_t>(width_), h = static_cast<size_t>(height_);
+        if (!buffer || length < 0 || static_cast<size_t>(length) < w * h * 3 / 2) return S_OK;
+        // Diagnostic: how many delivered frames carry a new picture.
+        {
+            uint64_t checksum = 1469598103934665603ULL;
+            for (size_t i = 0; i < w * h; i += 997) checksum = (checksum ^ buffer[i]) * 1099511628211ULL;
+            ++diagFrames_;
+            if (checksum != diagLast_) ++diagUnique_;
+            diagLast_ = checksum;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - diagSince_ >= std::chrono::seconds(5)) {
+                spdlog::debug("[CameraCapture] DirectShow delivered {} frames in 5 s, {} with a new picture",
+                             diagFrames_, diagUnique_);
+                diagFrames_ = diagUnique_ = 0;
+                diagSince_ = now;
+            }
+        }
+        CapturedFrame frame;
+        frame.width = width_;
+        frame.height = height_;
+        frame.stride = width_ * 4;
+        frame.timestamp = steadyTimestamp100ns();
+        frame.format = CapturedFrame::Format::BGRA;
+        frame.data.resize(w * h * 4);
+        const BYTE *yPlane = buffer;
+        const BYTE *uvPlane = buffer + w * h;
+        auto clip = [](int value) { return static_cast<uint8_t>(value < 0 ? 0 : value > 255 ? 255 : value); };
+        for (size_t y = 0; y < h; ++y) {
+            const BYTE *yRow = yPlane + y * w;
+            const BYTE *uvRow = uvPlane + (y / 2) * w;
+            uint8_t *out = frame.data.data() + y * w * 4;
+            for (size_t x = 0; x < w; ++x) {
+                const int c = 298 * (static_cast<int>(yRow[x]) - 16) + 128;
+                const int d = static_cast<int>(uvRow[x & ~static_cast<size_t>(1)]) - 128;
+                const int e = static_cast<int>(uvRow[x | 1]) - 128;
+                out[0] = clip((c + 541 * d) >> 8);
+                out[1] = clip((c - 55 * d - 136 * e) >> 8);
+                out[2] = clip((c + 459 * e) >> 8);
+                out[3] = 0xFF;
+                out += 4;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            latest_ = std::move(frame);
+            hasFrame_ = true;
+        }
+        ready_.notify_one();
+        return S_OK;
+    }
+
+    long callbacks() const { return callbacks_.load(std::memory_order_relaxed); }
+    long lastLength() const { return lastLength_.load(std::memory_order_relaxed); }
+
+  private:
+    std::atomic<long> callbacks_{0};
+    std::atomic<long> lastLength_{0};
+    const int width_;
+    const int height_;
+    const bool bottomUp_;
+    const bool nv12_;
+    uint64_t diagLast_ = 0;
+    int diagFrames_ = 0;
+    int diagUnique_ = 0;
+    std::chrono::steady_clock::time_point diagSince_ = std::chrono::steady_clock::now();
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    CapturedFrame latest_;
+    bool hasFrame_ = false;
+};
+
+// The sizes and frame rates a DirectShow-only camera offers.
+std::vector<CameraMode> enumerateDirectShowModes(const std::string &displayNameUtf8) {
+    std::vector<CameraMode> modes;
+    const std::wstring displayName = utf8ToWide(displayNameUtf8);
+    ComPtr<IBindCtx> bindContext;
+    ComPtr<IMoniker> moniker;
+    ComPtr<IBaseFilter> source;
+    ULONG eaten = 0;
+    HRESULT hr = CreateBindCtx(0, &bindContext);
+    if (SUCCEEDED(hr)) hr = MkParseDisplayName(bindContext.Get(), displayName.c_str(), &eaten, &moniker);
+    if (SUCCEEDED(hr)) hr = moniker->BindToObject(bindContext.Get(), nullptr, IID_PPV_ARGS(&source));
+    ComPtr<IGraphBuilder> graph;
+    ComPtr<ICaptureGraphBuilder2> builder;
+    if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&graph));
+    if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder));
+    if (SUCCEEDED(hr)) hr = builder->SetFiltergraph(graph.Get());
+    if (SUCCEEDED(hr)) hr = graph->AddFilter(source.Get(), L"Camera");
+    ComPtr<IAMStreamConfig> config;
+    if (SUCCEEDED(hr)) {
+        hr = builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(), IID_PPV_ARGS(&config));
+        if (FAILED(hr)) hr = builder->FindInterface(nullptr, &MEDIATYPE_Video, source.Get(), IID_PPV_ARGS(&config));
+    }
+    if (FAILED(hr) || !config) return modes;
+    int count = 0, size = 0;
+    if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || size <= 0) return modes;
+    std::vector<BYTE> caps(static_cast<size_t>(size));
+    for (int index = 0; index < count; ++index) {
+        AM_MEDIA_TYPE *type = nullptr;
+        if (FAILED(config->GetStreamCaps(index, &type, caps.data())) || !type) continue;
+        if (type->formattype == FORMAT_VideoInfo && type->pbFormat && type->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+            const auto *header = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat);
+            CameraMode mode;
+            mode.width = header->bmiHeader.biWidth;
+            mode.height = std::abs(header->bmiHeader.biHeight);
+            mode.fps = header->AvgTimePerFrame > 0 ? 10000000.0 / static_cast<double>(header->AvgTimePerFrame) : 0.0;
+            if (mode.width > 0 && mode.height > 0 && mode.fps > 0) modes.push_back(mode);
+        }
+        freeMediaTypeContents(*type);
+        CoTaskMemFree(type);
+    }
+    return modes;
+}
+
+// Best effort: ask the source for the requested size when it offers exactly that.
+void selectDirectShowFormat(ICaptureGraphBuilder2 *builder, IBaseFilter *source, int width, int height) {
+    ComPtr<IAMStreamConfig> config;
+    if (FAILED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source, IID_PPV_ARGS(&config))) || !config)
+        return;
+    int count = 0, size = 0;
+    if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || size <= 0) return;
+    std::vector<BYTE> caps(static_cast<size_t>(size));
+    for (int index = 0; index < count; ++index) {
+        AM_MEDIA_TYPE *type = nullptr;
+        if (FAILED(config->GetStreamCaps(index, &type, caps.data())) || !type) continue;
+        bool chosen = false;
+        if (type->formattype == FORMAT_VideoInfo && type->pbFormat && type->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+            const auto *header = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat);
+            if (header->bmiHeader.biWidth == width && std::abs(header->bmiHeader.biHeight) == height)
+                chosen = SUCCEEDED(config->SetFormat(type));
+        }
+        freeMediaTypeContents(*type);
+        CoTaskMemFree(type);
+        if (chosen) return;
+    }
+}
+
 }  // namespace
 
 class CameraCapture::Impl {
@@ -501,11 +795,69 @@ class CameraCapture::Impl {
         }
         CoTaskMemFree(devices);
 
+        // Fork: add DirectShow-only sources (OBS Virtual Camera) that the list above lacks.
+        for (auto &camera : enumerateDirectShowOnlyCameras()) {
+            const bool listed = std::any_of(cameras.begin(), cameras.end(),
+                [&camera](const WindowInfo &existing) { return existing.name == camera.name; });
+            if (listed) continue;
+            WindowInfo info;
+            info.id = std::string(kDirectShowIdPrefix) + camera.displayName;
+            info.name = std::move(camera.name);
+            info.executableName = "Video input device (DirectShow)";
+            cameras.push_back(std::move(info));
+        }
+
         std::stable_sort(cameras.begin(), cameras.end(), [](const auto &left, const auto &right) {
             return left.name < right.name;
         });
         setLastError({});
         return cameras;
+    }
+
+    // Fork: read the sizes and frame rates the camera offers. Opens the camera
+    // briefly; returns nothing if it cannot be read.
+    std::vector<CameraMode> enumerateModes(const std::string &deviceId) {
+        std::vector<CameraMode> modes;
+        if (deviceId.empty()) return modes;
+        ScopedComApartment apartment;
+        if (!apartment.usable()) return modes;
+        if (deviceId.rfind(kDirectShowIdPrefix, 0) == 0)
+            return enumerateDirectShowModes(deviceId.substr(sizeof(kDirectShowIdPrefix) - 1));
+        ScopedMediaFoundation mediaFoundation;
+        if (!mediaFoundation.started()) return modes;
+        const std::wstring deviceIdWide = utf8ToWide(deviceId);
+        ComPtr<IMFAttributes> sourceAttributes;
+        HRESULT hr = MFCreateAttributes(sourceAttributes.GetAddressOf(), 2);
+        if (SUCCEEDED(hr)) hr = sourceAttributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                                         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        if (SUCCEEDED(hr)) hr = sourceAttributes->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                                                           deviceIdWide.c_str());
+        ComPtr<IMFMediaSource> source;
+        if (SUCCEEDED(hr)) hr = MFCreateDeviceSource(sourceAttributes.Get(), source.GetAddressOf());
+        ComPtr<IMFSourceReader> reader;
+        if (SUCCEEDED(hr) && source)
+            hr = MFCreateSourceReaderFromMediaSource(source.Get(), nullptr, reader.GetAddressOf());
+        if (SUCCEEDED(hr) && reader) {
+            for (DWORD index = 0;; ++index) {
+                ComPtr<IMFMediaType> type;
+                if (FAILED(reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                                      index, type.GetAddressOf())) || !type)
+                    break;
+                UINT32 width = 0, height = 0, numerator = 0, denominator = 0;
+                MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
+                MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator);
+                if (width && height && numerator && denominator) {
+                    CameraMode mode;
+                    mode.width = static_cast<int>(width);
+                    mode.height = static_cast<int>(height);
+                    mode.fps = static_cast<double>(numerator) / static_cast<double>(denominator);
+                    modes.push_back(mode);
+                }
+            }
+        }
+        reader.Reset();
+        if (source) source->Shutdown();
+        return modes;
     }
 
     bool startCapture(const std::string &deviceId,
@@ -715,6 +1067,11 @@ class CameraCapture::Impl {
         if (!apartment.usable()) {
             failInitialization(
                 "COM initialization failed (" + hresultText(apartment.result()) + ")");
+            return;
+        }
+        if (deviceId.rfind(kDirectShowIdPrefix, 0) == 0) {
+            directShowLoop(deviceId.substr(sizeof(kDirectShowIdPrefix) - 1), requestedWidth, requestedHeight,
+                           callback, reportInitialization, failInitialization, initializationReported);
             return;
         }
         ScopedMediaFoundation mediaFoundation;
@@ -1006,6 +1363,164 @@ class CameraCapture::Impl {
         spdlog::info("[CameraCapture] Stopped");
     }
 
+    // Fork: capture a DirectShow-only camera. Runs on the capture thread.
+    void directShowLoop(const std::string &displayNameUtf8,
+                        int requestedWidth,
+                        int requestedHeight,
+                        const FrameCallback &callback,
+                        const std::function<void(bool)> &reportInitialization,
+                        const std::function<void(const std::string &)> &failInitialization,
+                        const bool &initializationReported) {
+        const std::wstring displayName = utf8ToWide(displayNameUtf8);
+        ComPtr<IBindCtx> bindContext;
+        ComPtr<IMoniker> moniker;
+        ComPtr<IBaseFilter> source;
+        ULONG eaten = 0;
+        HRESULT hr = CreateBindCtx(0, &bindContext);
+        if (SUCCEEDED(hr)) hr = MkParseDisplayName(bindContext.Get(), displayName.c_str(), &eaten, &moniker);
+        if (SUCCEEDED(hr)) hr = moniker->BindToObject(bindContext.Get(), nullptr, IID_PPV_ARGS(&source));
+        if (FAILED(hr) || !source) {
+            failInitialization("Could not open the selected camera (" + hresultText(hr) +
+                               "). If it is OBS Virtual Camera, check that OBS is installed and try again.");
+            return;
+        }
+
+        ComPtr<IGraphBuilder> graph;
+        ComPtr<ICaptureGraphBuilder2> builder;
+        ComPtr<IBaseFilter> grabberFilter;
+        ComPtr<IBaseFilter> nullRenderer;
+        ComPtr<ISampleGrabber> grabber;
+        hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&graph));
+        if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder));
+        if (SUCCEEDED(hr)) hr = builder->SetFiltergraph(graph.Get());
+        if (SUCCEEDED(hr)) hr = CoCreateInstance(kClsidSampleGrabber, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&grabberFilter));
+        if (SUCCEEDED(hr)) hr = grabberFilter.As(&grabber);
+        if (SUCCEEDED(hr)) hr = CoCreateInstance(kClsidNullRenderer, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&nullRenderer));
+        if (SUCCEEDED(hr)) hr = graph->AddFilter(source.Get(), L"Camera");
+        if (SUCCEEDED(hr)) hr = graph->AddFilter(grabberFilter.Get(), L"Grabber");
+        if (SUCCEEDED(hr)) hr = graph->AddFilter(nullRenderer.Get(), L"Null");
+        if (SUCCEEDED(hr)) {
+            AM_MEDIA_TYPE wanted{};
+            // NV12 first: it is what OBS Virtual Camera sends, and asking for
+            // RGB32 makes DirectShow insert a converter that passes no frames.
+            wanted.majortype = MEDIATYPE_Video;
+            wanted.subtype = MEDIASUBTYPE_NV12;
+            hr = grabber->SetMediaType(&wanted);
+        }
+        if (FAILED(hr)) {
+            failInitialization("Could not set up DirectShow capture (" + hresultText(hr) + ")");
+            return;
+        }
+        selectDirectShowFormat(builder.Get(), source.Get(), requestedWidth, requestedHeight);
+        hr = builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(),
+                                   grabberFilter.Get(), nullRenderer.Get());
+        if (FAILED(hr)) {
+            // Some software sources do not label their pin as a capture pin.
+            hr = builder->RenderStream(nullptr, &MEDIATYPE_Video, source.Get(),
+                                       grabberFilter.Get(), nullRenderer.Get());
+        }
+        if (FAILED(hr)) {
+            // Sources without NV12: let DirectShow convert to RGB32.
+            AM_MEDIA_TYPE rgb{};
+            rgb.majortype = MEDIATYPE_Video;
+            rgb.subtype = MEDIASUBTYPE_RGB32;
+            grabber->SetMediaType(&rgb);
+            hr = builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(),
+                                       grabberFilter.Get(), nullRenderer.Get());
+            if (FAILED(hr)) {
+                hr = builder->RenderStream(nullptr, &MEDIATYPE_Video, source.Get(),
+                                           grabberFilter.Get(), nullRenderer.Get());
+            }
+        }
+        if (FAILED(hr)) {
+            failInitialization("The camera would not connect (" + hresultText(hr) +
+                               "). It may be in use by another app, or its source is not started.");
+            return;
+        }
+
+        AM_MEDIA_TYPE connected{};
+        int width = 0, height = 0;
+        bool bottomUp = false;
+        bool nv12 = false;
+        if (SUCCEEDED(grabber->GetConnectedMediaType(&connected))) {
+            nv12 = connected.subtype == MEDIASUBTYPE_NV12;
+            if (connected.formattype == FORMAT_VideoInfo && connected.pbFormat &&
+                connected.cbFormat >= sizeof(VIDEOINFOHEADER)) {
+                const auto *header = reinterpret_cast<const VIDEOINFOHEADER *>(connected.pbFormat);
+                width = header->bmiHeader.biWidth;
+                height = std::abs(header->bmiHeader.biHeight);
+                bottomUp = !nv12 && header->bmiHeader.biHeight > 0;
+            }
+            freeMediaTypeContents(connected);
+        }
+        if (width <= 0 || height <= 0) {
+            failInitialization("The camera did not report a usable picture size");
+            return;
+        }
+
+        DirectShowFrameSink sink(width, height, bottomUp, nv12);
+        grabber->SetBufferSamples(FALSE);
+        grabber->SetOneShot(FALSE);
+        grabber->SetCallback(&sink, 1);
+        // No reference clock. With one, the null renderer schedules each frame
+        // by its timestamp and holds frames back; without it they pass straight
+        // through as the camera produces them.
+        ComPtr<IMediaFilter> mediaFilter;
+        if (SUCCEEDED(graph.As(&mediaFilter)) && mediaFilter) mediaFilter->SetSyncSource(nullptr);
+        ComPtr<IMediaControl> control;
+        hr = graph.As(&control);
+        if (SUCCEEDED(hr)) hr = control->Run();
+        if (FAILED(hr)) {
+            grabber->SetCallback(nullptr, 1);
+            failInitialization("The camera would not start (" + hresultText(hr) + ")");
+            return;
+        }
+
+        setLastError({});
+        capturing_.store(true, std::memory_order_release);
+        spdlog::info("[CameraCapture] DirectShow camera opened at {}x{} ({}); waiting for first frame",
+                     width, height, nv12 ? "NV12" : "RGB32");
+        const auto firstFrameDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (capturing_.load(std::memory_order_acquire)) {
+            CapturedFrame frame;
+            if (!sink.wait(frame, std::chrono::milliseconds(200))) {
+                if (!initializationReported && std::chrono::steady_clock::now() > firstFrameDeadline) {
+                    OAFilterState state = State_Stopped;
+                    const HRESULT stateHr = control->GetState(0, &state);
+                    spdlog::warn("[CameraCapture] DirectShow: no usable frame; callbacks={} lastLength={} needed={} graphState={} ({})",
+                                 sink.callbacks(), sink.lastLength(), static_cast<long long>(width) * height * 4,
+                                 static_cast<int>(state), hresultText(stateHr));
+                    failInitialization("The camera opened but sent no picture within 8 seconds. "
+                                       "For OBS Virtual Camera, press Start Virtual Camera in OBS, then try again.");
+                    break;
+                }
+                continue;
+            }
+            if (!initializationReported) {
+                setLastError({});
+                reportInitialization(true);
+                spdlog::info("[CameraCapture] DirectShow camera started at {}x{}", width, height);
+            }
+            if (callback) {
+                try {
+                    callback(std::move(frame));
+                } catch (const std::exception &error) {
+                    spdlog::warn("[CameraCapture] Frame callback failed: {}", error.what());
+                } catch (...) {
+                    spdlog::warn("[CameraCapture] Frame callback failed with an unknown exception");
+                }
+            }
+        }
+        if (!initializationReported) {
+            if (lastError().empty()) setLastError("The selected camera stopped before delivering a usable frame");
+            reportInitialization(false);
+        }
+        capturing_.store(false, std::memory_order_release);
+        control->Stop();
+        grabber->SetCallback(nullptr, 1);
+        spdlog::info("[CameraCapture] DirectShow camera stopped");
+    }
+
     std::atomic<bool> capturing_{false};
     std::thread captureThread_;
     mutable std::mutex activeSourceMutex_;
@@ -1021,6 +1536,7 @@ class CameraCapture::Impl {
 class CameraCapture::Impl {
   public:
     std::vector<WindowInfo> enumerateCameras() { return {}; }
+    std::vector<CameraMode> enumerateModes(const std::string &) { return {}; }
     bool startCapture(const std::string &, int, int, int, FrameCallback) { return false; }
     void stopCapture() {}
     bool isCapturing() const { return false; }
@@ -1038,6 +1554,10 @@ CameraCapture::~CameraCapture() {
 
 std::vector<WindowInfo> CameraCapture::getCameras() {
     return impl_->enumerateCameras();
+}
+
+std::vector<CameraMode> CameraCapture::getModes(const std::string &deviceId) {
+    return impl_->enumerateModes(deviceId);
 }
 
 bool CameraCapture::startCapture(const std::string &deviceId, int width, int height, int fps) {
