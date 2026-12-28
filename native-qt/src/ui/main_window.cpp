@@ -57,6 +57,7 @@
 #include <QMetaObject>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
@@ -523,6 +524,44 @@ void installSpinWheelGuard(QSpinBox *spin) {
     spin->installEventFilter(new SpinWheelGuard(spin));
 }
 
+// Fork: level meter in three zones on a -60 to 0 dBFS scale: green below
+// -18 dBFS, yellow from -18, red from -6. The zones are drawn faintly when
+// empty so the thresholds can be seen at rest.
+class LevelMeter final : public QProgressBar {
+  public:
+    using QProgressBar::QProgressBar;
+
+  protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF frame = QRectF(rect()).adjusted(.5, .5, -.5, -.5);
+        QPainterPath outline;
+        outline.addRoundedRect(frame, 4, 4);
+        painter.fillPath(outline, QColor("#0d1620"));
+        painter.setClipPath(outline);
+        const double span = maximum() - minimum();
+        const double level = span > 0 ? std::clamp((value() - minimum()) / span, 0.0, 1.0) : 0.0;
+        struct Zone { double from, to; const char *color; };
+        for (const Zone &zone : {Zone{0.0, 0.7, "#2ecc71"}, Zone{0.7, 0.9, "#f0b84d"}, Zone{0.9, 1.0, "#ff4d5a"}}) {
+            const double gap = zone.from > 0 ? 1.5 : 0.0;
+            const double left = frame.left() + frame.width() * zone.from + gap;
+            const double right = frame.left() + frame.width() * zone.to;
+            QColor colour(zone.color);
+            QColor resting = colour;
+            resting.setAlphaF(isEnabled() ? .16 : .08);
+            painter.fillRect(QRectF(left, frame.top(), right - left, frame.height()), resting);
+            if (level > zone.from) {
+                const double lit = frame.left() + frame.width() * std::min(level, zone.to);
+                if (lit > left) painter.fillRect(QRectF(left, frame.top(), lit - left, frame.height()), colour);
+            }
+        }
+        painter.setClipping(false);
+        painter.setPen(QColor("#2f4254"));
+        painter.drawPath(outline);
+    }
+};
+
 #ifdef _WIN32
 // Fork: device input routing shown on the Audio tab instead of a dialog.
 // Off = automatic (no map stored, upstream behaviour). On = the chosen device
@@ -563,14 +602,11 @@ class InputRoutingPanel final : public QGroupBox {
             input->setMinimumContentsLength(22);
             input->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
             installComboWheelGuard(input);
-            auto *meter = levels_[i] = new QProgressBar(this);
+            auto *meter = levels_[i] = new LevelMeter(this);
             meter->setTextVisible(false);
             meter->setRange(0, 60);
             meter->setValue(0);
             meter->setFixedHeight(10);
-            meter->setStyleSheet(QString(
-                "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
-                "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(COLOR_ACCENT));
             grid->addWidget(rowLabels_[i], i + 4, 0);
             grid->addWidget(input, i + 4, 1);
             grid->addWidget(meter, i + 4, 2);
@@ -2367,7 +2403,7 @@ void MainWindow::setupUI() {
     barMixColumn->setSpacing(2);
     auto *barMixTitle = new QLabel("Mix", this);
     barMixTitle->setStyleSheet(helpStyle);
-    auto *barMeter = new QProgressBar(this);
+    auto *barMeter = new LevelMeter(this);
     barMeter->setObjectName("barAudioMeter");
     barMeter->setAccessibleName("Mixed output audio level");
     barMeter->setRange(0, 100);
@@ -3342,6 +3378,30 @@ void MainWindow::setupUI() {
     // GO LIVE button
     auto *buttonLayout = barButtons;
 
+    // Fork: the microphone / input mute within reach on every tab. It drives the
+    // Audio tab's own button, so the two always agree.
+    auto *barMute = new QPushButton("Mute mic", this);
+    barMute->setObjectName("barMicrophoneMuteButton");
+    barMute->setAccessibleName("Mute microphone (bottom bar)");
+    barMute->setCheckable(true);
+    barMute->setToolTip("Mute or unmute the microphone / input. Computer sound continues.");
+    auto syncBarMute = [this, barMute] {
+        const bool muted = microphoneMuteButton_->isChecked();
+        const QSignalBlocker block(barMute);
+        barMute->setChecked(muted);
+        barMute->setEnabled(microphoneMuteButton_->isEnabled());
+        barMute->setText(muted ? "Mic muted" : "Mute mic");
+        barMute->setStyleSheet(muted && barMute->isEnabled()
+            ? QString("QPushButton { color: %1; border: 1px solid %1; font-weight: bold; }").arg(COLOR_RED) : QString());
+    };
+    connect(barMute, &QPushButton::clicked, this, [this] { if (microphoneMuteButton_->isEnabled()) microphoneMuteButton_->click(); });
+    connect(microphoneMuteButton_, &QPushButton::toggled, barMute, syncBarMute);
+    auto *barMuteTimer = new QTimer(this);
+    connect(barMuteTimer, &QTimer::timeout, barMute, syncBarMute); // follows enabled/disabled, which has no signal
+    barMuteTimer->start(250);
+    syncBarMute();
+    buttonLayout->addWidget(barMute);
+
     testStreamButton_ = new QPushButton("Test stream", this);
     testStreamButton_->setObjectName("testStreamButton");
     testStreamButton_->setToolTip("Check video and audio locally for eight seconds without publishing.");
@@ -3435,7 +3495,7 @@ void MainWindow::setupUI() {
     }
 
     auto makeAudioMeter = [this](const QString &objectName) {
-        auto *meter = new QProgressBar(this);
+        auto *meter = new LevelMeter(this);
         meter->setObjectName(objectName);
         const QString accessibleName = objectName == "audioMeter"
             ? QStringLiteral("Mixed output audio level")
@@ -3448,9 +3508,6 @@ void MainWindow::setupUI() {
         meter->setValue(0);
         meter->setTextVisible(false);
         meter->setFixedHeight(10);
-        meter->setStyleSheet(QString(
-            "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
-            "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(COLOR_ACCENT));
         return meter;
     };
 
@@ -3481,9 +3538,7 @@ void MainWindow::setupUI() {
     audioGrid->addWidget(audioLevelLabel_, 3, 3);
     connect(audioMeter_, &QProgressBar::valueChanged, barMeter, [this, barMeter](int value) {
         barMeter->setValue(value);
-        barMeter->setStyleSheet(audioMeter_->styleSheet());
     });
-    barMeter->setStyleSheet(audioMeter_->styleSheet());
 
     primaryAudioSourceLabel_ = new QLabel("Primary: -", this);
     primaryAudioSourceLabel_->setObjectName("primaryAudioSourceLabel");
@@ -3520,6 +3575,7 @@ void MainWindow::setupUI() {
     for (int i = 0; i < 6; ++i) {
         channels->addWidget(new QLabel(QString::number(i + 1), channelMeterRow_));
         auto *meter = channelMeters_[i] = makeAudioMeter(QString("outputChannelMeter%1").arg(i + 1));
+        meter->setRange(0, 60); // set in dB above -60, like the per-input meters
         meter->setAccessibleName(tr("Mixed output channel %1 peak").arg(i + 1));
         meter->setAccessibleDescription(tr("Peak level from -60 to 0 dBFS"));
         meter->setToolTip(tr("Channel %1 after routing, mixing and limiting").arg(i + 1));
@@ -6195,7 +6251,7 @@ void MainWindow::editInputRouting() {
         input->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         populate(input, map ? int((*map)[i]) : i + 1, nullptr);
         installComboWheelGuard(input);
-        auto *meter = levels[i] = new QProgressBar(&panel);
+        auto *meter = levels[i] = new LevelMeter(&panel);
         meter->setTextVisible(false);
         meter->setRange(0, 60);
         meter->setValue(0);
@@ -6883,28 +6939,18 @@ void MainWindow::updateAudioMeter(QProgressBar *meter, QLabel *label, float rms,
         return;
     }
 
-    double db = (rms > 1.0e-6f) ? (20.0 * std::log10(static_cast<double>(rms))) : -90.0;
+    // Fork: bar and number both show the peak in dBFS, so the colour zones
+    // (yellow from -18, red from -6) mean the same thing on every meter.
+    const float level = std::max(rms, peak);
+    double db = (level > 1.0e-6f) ? (20.0 * std::log10(static_cast<double>(level))) : -90.0;
     db = std::clamp(db, -90.0, 0.0);
-    int meterPct = static_cast<int>(std::round(((db + 60.0) / 60.0) * 100.0));
-    meterPct = std::clamp(meterPct, 0, 100);
-    meterPct = std::max(meterPct, static_cast<int>(std::round(std::clamp(peak, 0.0f, 1.0f) * 100.0f)));
-    meter->setValue(meterPct);
+    meter->setValue(std::clamp(static_cast<int>(std::round(((db + 60.0) / 60.0) * 100.0)), 0, 100));
 
     if (db <= -89.0) {
         label->setText("-inf dB");
     } else {
         label->setText(QString("%1 dB").arg(db, 0, 'f', 1));
     }
-
-    QString meterColor = COLOR_ACCENT;
-    if (meterPct >= 85) {
-        meterColor = COLOR_RED;
-    } else if (meterPct >= 65) {
-        meterColor = COLOR_YELLOW;
-    }
-    meter->setStyleSheet(QString(
-        "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
-        "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(meterColor));
 }
 
 void MainWindow::resetOperatorHealthUi() {
