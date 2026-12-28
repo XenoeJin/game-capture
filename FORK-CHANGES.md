@@ -114,7 +114,7 @@ have to be re-applied by hand on the original layout. The parts:
 | Audio mixer rows | Computer sound, Microphone / input and Mix rows with meters; meters run while idle | Partly (idle meters) |
 | Level meters | -60 to 0 dBFS peak scale with the same colour points as OBS: green, yellow from -20, red from -9. A tick holds the highest recent level for a second; the right-hand end and outline stay red for three seconds (or until clicked) after reaching -1 dBFS. Bar and number both show peak | Yes |
 | Mute on the bottom bar | "Mute mic" beside Go Live, in step with the Audio tab's button | Yes |
-| Input routing panel | Automatic or Custom. Custom picks which interface inputs feed each sent channel, with a level per input. Rows can be changed while live and the levels keep running (engine: `setLiveMicrophoneMap`, `takeInputChannelPeaks` in `versus_app`). Automatic/Custom itself is locked while live | Yes, with change 3 |
+| Input routing panel | Automatic or Custom; ASIO devices are Custom only, starting from inputs 1 to 6 in order. Each row has a level bar and a dB reading. Custom picks which interface inputs feed each sent channel, with a level per input. Rows can be changed while live and the levels keep running (engine: `setLiveMicrophoneMap`, `takeInputChannelPeaks` in `versus_app`). Automatic/Custom itself is locked while live | Yes, with change 3 |
 | Six per-channel meters | Shown while live in six-channel mode, refreshed about 8 times a second | Yes |
 | Camera size and rate | Lists the camera's own modes; re-read on focus and Refresh; warning below 640x360 | Yes, with change 2 |
 | Close prompt | Closing the window asks: Quit, Keep running in tray, Cancel | Yes |

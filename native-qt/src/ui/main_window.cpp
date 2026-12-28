@@ -678,6 +678,11 @@ class InputRoutingPanel final : public QGroupBox {
             grid->addWidget(rowLabels_[i], i + 4, 0);
             grid->addWidget(input, i + 4, 1);
             grid->addWidget(meter, i + 4, 2);
+            auto *reading = readings_[i] = new QLabel("-inf dB", this);
+            reading->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+            reading->setMinimumWidth(70);
+            reading->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            grid->addWidget(reading, i + 4, 3);
             connect(input, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
                 if (!loading_ && onChanged) onChanged();
             });
@@ -730,8 +735,11 @@ class InputRoutingPanel final : public QGroupBox {
         outputs_ = outputs;
         deviceLabel_->setText(name);
         const auto map = audio::parseInputMap(routes.toStdString());
+        customOnly_ = id.startsWith("asio:");
+        automaticRadio_->setVisible(!customOnly_);
+        customRadio_->setVisible(!customOnly_);
         loading_ = true;
-        customCheck_->setChecked(map.has_value());
+        customCheck_->setChecked(map.has_value() || customOnly_);
         for (int i = 0; i < 6; ++i) populate(inputs_[i], map ? int((*map)[i]) : i + 1);
         loading_ = false;
         updateRows();
@@ -759,7 +767,7 @@ class InputRoutingPanel final : public QGroupBox {
         customRadio_->setEnabled(!live);
         automaticRadio_->setToolTip(locked);
         customRadio_->setToolTip(locked);
-        for (auto *meter : levels_) meter->setValue(0);
+        for (int i = 0; i < 6; ++i) setLevel(i, 0.0f);
         status_->setText(live ? (customCheck_->isChecked()
                 ? QString("Live: changing a row takes effect straight away.")
                 : outputs_ == 6 ? QString("Live.") : QString("Live: the level shows on the Microphone / input row above."))
@@ -773,7 +781,7 @@ class InputRoutingPanel final : public QGroupBox {
         for (int i = 0; i < outputs_; ++i) {
             const int ch = custom ? inputs_[i]->currentData().toInt() : i + 1;
             const float peak = ch > 0 && ch <= int(std::min<uint32_t>(channels, 64)) ? peaks[ch - 1] : 0.0f;
-            levels_[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+            setLevel(i, peak);
         }
     }
 
@@ -795,6 +803,13 @@ class InputRoutingPanel final : public QGroupBox {
     }
 
   private:
+    // Bar and number for one row, both peak in dBFS like the meters above.
+    void setLevel(int row, float peak) {
+        levels_[row]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+        readings_[row]->setText(peak > .001f
+            ? QString("%1 dB").arg(20.0 * std::log10(std::min(peak, 1.0f)), 0, 'f', 1) : QString("-inf dB"));
+    }
+
     void populate(QComboBox *input, int selected) {
         const QSignalBlocker block(input);
         input->clear();
@@ -827,11 +842,14 @@ class InputRoutingPanel final : public QGroupBox {
             inputs_[i]->setVisible(visible);
             inputs_[i]->setEnabled(custom);
             levels_[i]->setVisible(visible);
+            readings_[i]->setVisible(visible);
+            readings_[i]->setAccessibleName("Input level in decibels for " + rowLabels_[i]->text());
         }
         for (auto *heading : headings_) heading->setVisible(custom || outputs_ == 6);
         const QString target = outputs_ == 1 ? QString("mono") : QString("stereo");
         note_->setText(custom
-            ? QString("Each channel sends exactly the device input you pick. None, or an input the device does not have, is silent.")
+            ? QString(customOnly_ ? "ASIO devices always use custom routing. " : "") +
+              QString("Each channel sends exactly the device input you pick. None, or an input the device does not have, is silent.")
             : outputs_ == 6
                 ? QString("The device's first six inputs are sent as channels 1 to 6.")
             : knownChannels_ > 2
@@ -855,7 +873,7 @@ class InputRoutingPanel final : public QGroupBox {
             }
             for (auto &peak : peaks_) peak = 0;
             for (auto &square : squares_) square = 0;
-            for (auto *meter : levels_) meter->setValue(0);
+            for (int i = 0; i < 6; ++i) setLevel(i, 0.0f);
             monitorButton_->setText("Check levels");
             status_->setText({});
             if (onLevel) onLevel(0.0f, 0.0f);
@@ -946,7 +964,7 @@ class InputRoutingPanel final : public QGroupBox {
                 if (ch > 0 && ch <= 256) sentSquare = std::max(sentSquare, squares[ch - 1]);
             }
             if (peak >= .001f) lastSignal_.restart();
-            levels_[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+            setLevel(i, peak);
         }
         if (onLevel) onLevel(std::sqrt(sentSquare), sentPeak);
         if (!waiting_) {
@@ -971,6 +989,8 @@ class InputRoutingPanel final : public QGroupBox {
     QRadioButton *automaticRadio_ = nullptr;
     QRadioButton *customRadio_ = nullptr;
     std::array<QLabel *, 3> headings_{};
+    std::array<QLabel *, 6> readings_{};
+    bool customOnly_ = false; // ASIO: the first inputs are rarely the ones wanted, so there is no Automatic
     bool live_ = false;
     QPushButton *monitorButton_ = nullptr;
     std::array<QLabel *, 6> rowLabels_{};
@@ -2747,6 +2767,7 @@ void MainWindow::setupUI() {
     microphoneDeviceSelect_->setAccessibleName("Microphone or input device");
     microphoneDeviceSelect_->setToolTip(
         "No microphone is captured by default. Select an input to add it to your audio; mute it live with the adjacent button.");
+    microphoneDeviceSelect_->setMaxVisibleItems(24); // show a long device list without scrolling
     refreshMicrophoneDevices();
     installComboWheelGuard(microphoneDeviceSelect_);
     microphoneLabel->setBuddy(microphoneDeviceSelect_);
@@ -2754,6 +2775,7 @@ void MainWindow::setupUI() {
     microphoneMuteButton_->setObjectName("microphoneMuteButton");
     microphoneMuteButton_->setAccessibleName("Mute microphone");
     microphoneMuteButton_->setCheckable(true);
+    microphoneMuteButton_->setFixedWidth(96); // same width for "Mute" and "Unmute"
     microphoneMuteButton_->setEnabled(false);
     microphoneMuteButton_->setToolTip("Mute or unmute only the microphone while live. Game/app audio continues.");
     connect(microphoneMuteButton_, &QPushButton::toggled, this, [this](bool muted) {
@@ -3497,6 +3519,7 @@ void MainWindow::setupUI() {
     barMute->setObjectName("barMicrophoneMuteButton");
     barMute->setAccessibleName("Mute microphone (bottom bar)");
     barMute->setCheckable(true);
+    barMute->setFixedWidth(112); // same width for "Mute mic" and "Mic muted"
     barMute->setToolTip("Mute or unmute the microphone / input. Computer sound continues.");
     auto syncBarMute = [this, barMute] {
         const bool muted = microphoneMuteButton_->isChecked();
@@ -3698,8 +3721,8 @@ void MainWindow::setupUI() {
     }
     channelMeterRow_->hide();
     audioGrid->addWidget(channelMeterRow_, 4, 0, 1, 6);
-    audioGrid->setColumnStretch(1, 3);
-    audioGrid->setColumnStretch(2, 4);
+    audioGrid->setColumnStretch(1, 5);
+    audioGrid->setColumnStretch(2, 3);
     audioGrid->setColumnMinimumWidth(4, 90);
 
     // Share link
@@ -6591,6 +6614,12 @@ void MainWindow::refreshInputRoutingPanel() {
     if (!hasDevice) {
         inputRoutingPanel_->stopMonitoring();
         return;
+    }
+    // ASIO has no Automatic: store the plain order as its starting map, so what the panel
+    // shows is what go-live sends.
+    if (id.startsWith("asio:") && !audio::parseInputMap(inputRoutes_.value(id).toString().toStdString())) {
+        inputRoutes_.insert(id, QStringLiteral("1,2,3,4,5,6"));
+        if (!loadingPersistedSettings_) savePersistedSettings();
     }
     // WASAPI entries are listed as "... - 48 kHz, 2 ch, 32-bit"; use that until the device is opened.
     const auto match = QRegularExpression("(\\d+) ch\\b").match(microphoneDeviceSelect_->currentText());
