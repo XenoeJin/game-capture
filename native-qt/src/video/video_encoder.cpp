@@ -4387,7 +4387,21 @@ class VideoEncoder::Impl {
         comInitialized_ = false;
     }
 
+    // Fork: release retired NVIDIA MFT instances once each has been shut down
+    // for at least `minimumAge`, giving queued driver work time to finish.
+    void releaseRetiredTransforms(std::chrono::milliseconds minimumAge) {
+        for (auto &retired : retiredTransforms_) {
+            const auto readyAt = retired.retiredAt + minimumAge;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < readyAt) std::this_thread::sleep_for(readyAt - now);
+            retired.eventGenerator.Reset();
+            retired.transform.Reset();
+        }
+        retiredTransforms_.clear();
+    }
+
     void shutdownMf() {
+        releaseRetiredTransforms(std::chrono::milliseconds(500));
         dxgiDeviceManager_.Reset();
         d3dContext_.Reset();
         d3dDevice_.Reset();
@@ -4706,6 +4720,18 @@ class VideoEncoder::Impl {
                     spdlog::warn("[VideoEncoder] Async MFT did not expose required IMFShutdown hr=0x{:08x}",
                                  static_cast<unsigned>(queryHr));
                 }
+            }
+            if (nvidia) {
+                // Fork: NVIDIA's async H.264 MFT can still run a queued work
+                // item after shutdown reports completion. Releasing the last
+                // reference here destroyed the object under that work item
+                // (access violation in nvEncMFTH264x.dll on a work-queue
+                // thread). Keep the shut-down instance alive and release it
+                // later, in shutdownMf().
+                retiredTransforms_.push_back({std::move(transform_), std::move(eventGenerator_),
+                                              std::chrono::steady_clock::now()});
+                spdlog::debug("[VideoEncoder] Retired NVIDIA MFT instance kept alive ({} held)",
+                              retiredTransforms_.size());
             }
             eventGenerator_.Reset();
             transform_.Reset();
@@ -5038,6 +5064,12 @@ class VideoEncoder::Impl {
     ComPtr<ID3D11DeviceContext> d3dContext_;
     ComPtr<IMFDXGIDeviceManager> dxgiDeviceManager_;
     ComPtr<IMFMediaEventGenerator> eventGenerator_;
+    struct RetiredTransform {
+        ComPtr<IMFTransform> transform;
+        ComPtr<IMFMediaEventGenerator> eventGenerator;
+        std::chrono::steady_clock::time_point retiredAt;
+    };
+    std::vector<RetiredTransform> retiredTransforms_;
     ICodecAPI* codecApi_ = nullptr;
     GUID inputSubtype_ = MFVideoFormat_NV12;
     DWORD reusableRgbBytes_ = 0;
