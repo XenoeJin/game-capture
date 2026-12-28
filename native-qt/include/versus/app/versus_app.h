@@ -64,6 +64,9 @@ struct StreamMetrics {
     double audioBitrateKbps = 0.0;
     double frameRate = 0.0;
     double captureRate = 0.0;
+    // Fork: pictures that differed from the one before, and how long ago the last one was (-1 when unknown).
+    uint64_t videoPicturesChanged = 0;
+    double secondsSincePictureChange = -1.0;
     double droppedFrameRate = 0.0;
     int width = 0;
     int height = 0;
@@ -625,6 +628,10 @@ class VersusApp {
     std::atomic<uint64_t> videoBytesSent_{0};
     std::atomic<uint64_t> audioBytesSent_{0};
     std::atomic<uint64_t> videoFramesCaptured_{0};
+    // Fork: tells a frozen source from a moving one.
+    std::atomic<uint64_t> videoPicturesChanged_{0};
+    std::atomic<int64_t> lastPictureChangeMs_{0};
+    uint64_t lastPictureSignature_ = 0;
     std::atomic<uint64_t> videoFramesSent_{0};
     std::atomic<uint64_t> videoFramesDropped_{0};
     std::atomic<uint64_t> audioPacketsSent_{0};

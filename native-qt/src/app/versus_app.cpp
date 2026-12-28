@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <cctype>
 #include <cstddef>
 #include <cmath>
@@ -966,6 +967,8 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
     videoBytesSent_.store(0, std::memory_order_relaxed);
     audioBytesSent_.store(0, std::memory_order_relaxed);
     videoFramesCaptured_.store(0, std::memory_order_relaxed);
+    videoPicturesChanged_.store(0, std::memory_order_relaxed);
+    lastPictureChangeMs_.store(0, std::memory_order_relaxed);
     videoFramesSent_.store(0, std::memory_order_relaxed);
     videoFramesDropped_.store(0, std::memory_order_relaxed);
     audioPacketsSent_.store(0, std::memory_order_relaxed);
@@ -1588,6 +1591,8 @@ bool VersusApp::goLive(const StartOptions &options) {
     videoBytesSent_.store(0, std::memory_order_relaxed);
     audioBytesSent_.store(0, std::memory_order_relaxed);
     videoFramesCaptured_.store(0, std::memory_order_relaxed);
+    videoPicturesChanged_.store(0, std::memory_order_relaxed);
+    lastPictureChangeMs_.store(0, std::memory_order_relaxed);
     videoFramesSent_.store(0, std::memory_order_relaxed);
     videoFramesDropped_.store(0, std::memory_order_relaxed);
     audioPacketsSent_.store(0, std::memory_order_relaxed);
@@ -2117,6 +2122,12 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
         }
     }
     metrics.videoFramesCaptured = captured;
+    metrics.videoPicturesChanged = videoPicturesChanged_.load(std::memory_order_relaxed);
+    if (const int64_t changedMs = lastPictureChangeMs_.load(std::memory_order_relaxed); changedMs > 0) {
+        const int64_t steadyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        metrics.secondsSincePictureChange = std::max<int64_t>(0, steadyMs - changedMs) / 1000.0;
+    }
     metrics.videoFramesSent = videoFrames;
     metrics.videoFramesDropped = droppedFrames;
     metrics.audioPacketsSent = audioPackets;
@@ -8431,6 +8442,25 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     static auto lastLog = std::chrono::steady_clock::now();
     frameCount++;
     videoFramesCaptured_.fetch_add(1, std::memory_order_relaxed);
+    // Fork: a sparse signature of the picture. A source can keep delivering
+    // frames, or the encoder can keep repeating one, while the picture itself
+    // has stopped; the frame rate alone does not show that.
+    if (frame.data.size() >= 4096) {
+        uint64_t signature = frame.data.size();
+        const uint8_t *bytes = frame.data.data();
+        const size_t words = frame.data.size() / 8;
+        for (size_t word = 0; word < words; word += 61) {
+            uint64_t value;
+            std::memcpy(&value, bytes + word * 8, 8);
+            signature = (signature ^ value) * 0x9E3779B97F4A7C15ull;
+        }
+        if (signature != lastPictureSignature_ || lastPictureChangeMs_.load(std::memory_order_relaxed) == 0) {
+            lastPictureSignature_ = signature;
+            videoPicturesChanged_.fetch_add(1, std::memory_order_relaxed);
+            lastPictureChangeMs_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+        }
+    }
     updateSourceHealthFromFrame(frame);
 
     const auto videoState = videoStateSnapshot();
