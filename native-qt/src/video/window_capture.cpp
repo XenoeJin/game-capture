@@ -377,6 +377,10 @@ class WindowCapture::Impl {
 
             DWORD processId = 0;
             GetWindowThreadProcessId(hwnd, &processId);
+            // Fork: do not offer this app's own windows as a capture source.
+            if (processId == GetCurrentProcessId()) {
+                return TRUE;
+            }
 
             HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
             std::string executableName;
