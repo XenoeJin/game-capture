@@ -1076,8 +1076,10 @@ class IdleAppAudioMonitor final : public QObject {};
 #endif
 
 // Fork: opens the selected source while the app is idle, only to feed the
-// preview. It has its own capture objects, apart from the stream's, and is
-// stopped before the stream opens the source.
+// preview. It has its own capture object, apart from the stream's, and is
+// stopped before the stream opens the source. The capture object exists only
+// while a preview is running: merely having one costs processor time during a
+// stream (measured: about 2.5% of one core with window capture).
 class IdlePreviewSource final {
   public:
     std::function<void(std::shared_ptr<const video::CapturedFrame>)> onFrame;
@@ -1094,14 +1096,17 @@ class IdlePreviewSource final {
         };
         bool started = false;
         if (mode == "window") {
-            window_.setFrameCallback(deliver);
-            started = window_.startCapture(id, width, height, fps);
+            window_ = std::make_unique<video::WindowCapture>();
+            window_->setFrameCallback(deliver);
+            started = window_->startCapture(id, width, height, fps);
         } else if (mode == "camera") {
-            camera_.setFrameCallback(deliver);
-            started = camera_.startCapture(id, width, height, fps);
+            camera_ = std::make_unique<video::CameraCapture>();
+            camera_->setFrameCallback(deliver);
+            started = camera_->startCapture(id, width, height, fps);
         } else if (mode == "spout") {
-            spout_.setFrameCallback(deliver);
-            started = spout_.startCapture(id, width, height, fps);
+            spout_ = std::make_unique<video::SpoutCapture>();
+            spout_->setFrameCallback(deliver);
+            started = spout_->startCapture(id, width, height, fps);
         }
         if (!started) {
             stop();
@@ -1117,9 +1122,12 @@ class IdlePreviewSource final {
 
     void stop() {
 #ifdef _WIN32
-        if (window_.isCapturing()) window_.stopCapture();
-        if (camera_.isCapturing()) camera_.stopCapture();
-        if (spout_.isCapturing()) spout_.stopCapture();
+        if (window_) window_->stopCapture();
+        if (camera_) camera_->stopCapture();
+        if (spout_) spout_->stopCapture();
+        window_.reset();
+        camera_.reset();
+        spout_.reset();
 #endif
         key_.clear();
     }
@@ -1127,9 +1135,9 @@ class IdlePreviewSource final {
   private:
     QString key_;
 #ifdef _WIN32
-    video::WindowCapture window_;
-    video::CameraCapture camera_;
-    video::SpoutCapture spout_;
+    std::unique_ptr<video::WindowCapture> window_;
+    std::unique_ptr<video::CameraCapture> camera_;
+    std::unique_ptr<video::SpoutCapture> spout_;
 #endif
 };
 
