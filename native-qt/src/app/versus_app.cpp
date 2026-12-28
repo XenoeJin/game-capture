@@ -3229,9 +3229,15 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                                      const char *role) {
         // Gate the microphone before either primary or additional routing, so
         // live mute also covers fallback-to-primary without muting game audio.
-        const auto map = audioOutputChannels_.load() == 6 ? lifecycleState.microphoneMap : std::nullopt;
-        const auto gatedCallback = [this, callback, map](audio::StreamChunk &&chunk) {
-            if (map) audio::routeInputChannels(chunk, *map);
+        // Fork: an explicit input map also applies in stereo and mono, where it
+        // picks the device inputs to send instead of mixing all of them.
+        const int routedOutputs = audioOutputChannels_.load();
+        const auto map = lifecycleState.microphoneMap;
+        const auto gatedCallback = [this, callback, map, routedOutputs](audio::StreamChunk &&chunk) {
+            if (map) {
+                if (routedOutputs == 6) audio::routeInputChannels(chunk, *map);
+                else audio::routeInputChannels(chunk, *map, routedOutputs == 1 ? 1 : 2);
+            }
             if (microphoneMuted_.load(std::memory_order_relaxed))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
             callback(std::move(chunk));

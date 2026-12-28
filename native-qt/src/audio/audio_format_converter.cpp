@@ -122,6 +122,20 @@ void routeInputChannels(StreamChunk &chunk, const InputMap &map) {
     chunk.samples.swap(routed);
 }
 
+void routeInputChannels(StreamChunk &chunk, const InputMap &map, size_t outputs) {
+    if (chunk.channels == 0) return;
+    outputs = std::clamp<size_t>(outputs, 1, map.size());
+    const size_t frames = chunk.samples.size() / chunk.channels;
+    std::vector<float> routed(frames * outputs);
+    for (size_t ch = 0; ch < outputs; ++ch) {
+        if (!map[ch] || map[ch] > chunk.channels) continue;
+        for (size_t i = 0; i < frames; ++i)
+            routed[i * outputs + ch] = sanitizeFloat(chunk.samples[i * chunk.channels + map[ch] - 1]);
+    }
+    chunk.channels = uint32_t(outputs);
+    chunk.samples.swap(routed);
+}
+
 std::vector<float> normalizeAudioForOpus(const StreamChunk &chunk, AudioResamplerState *state,
                                         uint32_t outputChannels) {
     constexpr uint32_t kOpusSampleRate = 48000;

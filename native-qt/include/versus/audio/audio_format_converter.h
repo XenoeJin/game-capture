@@ -33,6 +33,8 @@ bool convertInterleavedAudioToFloat(const uint8_t *data,
 using InputMap = std::array<uint32_t, 6>;
 std::optional<InputMap> parseInputMap(std::string_view value);
 void routeInputChannels(StreamChunk &chunk, const InputMap &map);
+// Fork: route only the first `outputs` slots (1 for mono, 2 for stereo).
+void routeInputChannels(StreamChunk &chunk, const InputMap &map, size_t outputs);
 
 // One state per capture stream. Retains interpolation phase across packet boundaries.
 struct AudioResamplerState {
