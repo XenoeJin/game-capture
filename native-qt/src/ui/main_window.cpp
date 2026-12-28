@@ -21,11 +21,13 @@
 #include <QAccessible>
 #include <QApplication>
 #include <QClipboard>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QInputDialog>
 #include <QTableWidget>
 #include <QHeaderView>
+#include <QListView>
 #include <QColorDialog>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -42,6 +44,7 @@
 #include <QFormLayout>
 #include <QFontDatabase>
 #include <QFrame>
+#include <QGroupBox>
 #include <QGuiApplication>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -69,6 +72,10 @@
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStyle>
+#include <QTabBar>
+#include <QToolButton>
+#include <QTabWidget>
+#include <QTimer>
 #include <QStringList>
 #include <QUrlQuery>
 #include <QUrl>
@@ -147,8 +154,8 @@ static QByteArray protectOutputProfiles(const QByteArray &input, bool decrypt) {
 }
 #endif
 
-static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
-    if (!form || !field) return;
+static bool setFormRowVisibleIn(QFormLayout *form, QWidget *field, bool visible) {
+    if (!form || !field) return false;
     for (int row = 0; row < form->rowCount(); ++row) {
         auto *item = form->itemAt(row, QFormLayout::FieldRole);
         if (!item) item = form->itemAt(row, QFormLayout::SpanningRole);
@@ -178,6 +185,39 @@ static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
             if (auto *label = form->labelForField(widget)) label->setVisible(visible);
             form->invalidate();
 #endif
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fork: settings live in several forms (one per group on each tab). Callers
+// still pass the form they used upstream; if the field is not in it, use the
+// form that actually holds the field.
+static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
+    if (!field) return;
+    if (setFormRowVisibleIn(form, field, visible)) return;
+    for (QWidget *w = field->parentWidget(); w; w = w->parentWidget()) {
+        auto *other = qobject_cast<QFormLayout *>(w->layout());
+        if (other && other != form && setFormRowVisibleIn(other, field, visible)) return;
+    }
+}
+
+// Fork: switch to the tab that holds a control and scroll it into view.
+static void revealControl(QWidget *window, QWidget *target) {
+    if (!window || !target) return;
+    auto *tabs = window->findChild<QTabWidget *>("mainTabs");
+    if (!tabs) return;
+    for (int i = 0; i < tabs->count(); ++i) {
+        auto *scroll = qobject_cast<QScrollArea *>(tabs->widget(i));
+        if (scroll && scroll->widget() && scroll->widget()->isAncestorOf(target)) {
+            tabs->setCurrentIndex(i);
+            for (QWidget *w = target->parentWidget(); w; w = w->parentWidget()) {
+                if (!w->property("forkCollapsible").toBool()) continue;
+                if (auto *toggle = qobject_cast<QAbstractButton *>(w->property("forkToggle").value<QObject *>()))
+                    toggle->setChecked(true);
+            }
+            scroll->ensureWidgetVisible(target);
             return;
         }
     }
@@ -482,6 +522,389 @@ void installSpinWheelGuard(QSpinBox *spin) {
     spin->setFocusPolicy(Qt::StrongFocus);
     spin->installEventFilter(new SpinWheelGuard(spin));
 }
+
+#ifdef _WIN32
+// Fork: device input routing shown on the Audio tab instead of a dialog.
+// Off = automatic (no map stored, upstream behaviour). On = the chosen device
+// inputs are sent, in six-channel, stereo and mono modes.
+class InputRoutingPanel final : public QGroupBox {
+  public:
+    std::function<void()> onChanged;
+    // Level of the inputs being sent, for the microphone / input row's meter.
+    std::function<void(float rms, float peak)> onLevel;
+
+    explicit InputRoutingPanel(QWidget *parent) : QGroupBox("Device inputs", parent) {
+        setObjectName("inputRoutingPanel");
+        const QString dim = QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM);
+        auto *grid = new QGridLayout(this);
+        grid->setHorizontalSpacing(12);
+        grid->setVerticalSpacing(8);
+        deviceLabel_ = new QLabel(this);
+        deviceLabel_->setTextFormat(Qt::PlainText);
+        deviceLabel_->setWordWrap(true);
+        grid->addWidget(deviceLabel_, 0, 0, 1, 3);
+        customCheck_ = new QCheckBox("Choose which device inputs are sent", this);
+        customCheck_->setObjectName("inputRoutingCustomCheck");
+        grid->addWidget(customCheck_, 1, 0, 1, 3);
+        note_ = new QLabel(this);
+        note_->setWordWrap(true);
+        note_->setStyleSheet(dim);
+        grid->addWidget(note_, 2, 0, 1, 3);
+        int column = 0;
+        for (const char *heading : {"Sent as", "Device input", "Input level"}) {
+            auto *label = new QLabel(heading, this);
+            label->setStyleSheet(dim);
+            grid->addWidget(label, 3, column++);
+        }
+        for (int i = 0; i < 6; ++i) {
+            rowLabels_[i] = new QLabel(this);
+            auto *input = inputs_[i] = new QComboBox(this);
+            input->setObjectName(QString("inputSlot%1").arg(i + 1));
+            input->setMinimumContentsLength(22);
+            input->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            installComboWheelGuard(input);
+            auto *meter = levels_[i] = new QProgressBar(this);
+            meter->setTextVisible(false);
+            meter->setRange(0, 60);
+            meter->setValue(0);
+            meter->setFixedHeight(10);
+            meter->setStyleSheet(QString(
+                "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
+                "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(COLOR_ACCENT));
+            grid->addWidget(rowLabels_[i], i + 4, 0);
+            grid->addWidget(input, i + 4, 1);
+            grid->addWidget(meter, i + 4, 2);
+            connect(input, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+                if (!loading_ && onChanged) onChanged();
+            });
+        }
+        grid->setColumnStretch(2, 1);
+        status_ = new QLabel(this);
+        status_->setObjectName("inputPreviewStatus");
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
+        status_->setStyleSheet(dim);
+        monitorButton_ = new QPushButton("Check levels", this);
+        monitorButton_->setObjectName("previewInputs");
+        monitorButton_->setCheckable(true);
+        monitorButton_->setToolTip("Opens the device and shows its input levels here. Nothing is sent; it stays on this PC.");
+        // Fork: levels are shown whenever the app is idle, so there is no button to press.
+        monitorButton_->hide();
+        grid->addWidget(status_, 10, 0, 1, 3);
+
+        connect(customCheck_, &QCheckBox::toggled, this, [this](bool custom) {
+            // Unticked means the normal order is sent, so the greyed rows show that, not an earlier choice.
+            if (!custom && !loading_)
+                for (int i = 0; i < 6; ++i) populate(inputs_[i], i + 1);
+            updateRows();
+            if (!loading_ && onChanged) onChanged();
+        });
+        connect(monitorButton_, &QPushButton::toggled, this, [this](bool on) { setMonitoring(on); });
+        connect(&refresh_, &QTimer::timeout, this, [this] { tick(); });
+        updateRows();
+    }
+
+    ~InputRoutingPanel() override { stopMonitoring(); }
+
+    void setDevice(const QString &id, const QString &name, const QString &routes, int outputs, int guessedChannels) {
+        outputs = outputs == 6 ? 6 : outputs == 1 ? 1 : 2;
+        if (id == deviceId_ && name == deviceName_ && routes == routes_ && outputs == outputs_) return;
+        if (id != deviceId_) {
+            stopMonitoring();
+            knownChannels_ = guessedChannels;
+            inputNames_.clear();
+            failed_ = false;
+        }
+        deviceId_ = id;
+        deviceName_ = name;
+        routes_ = routes;
+        outputs_ = outputs;
+        deviceLabel_->setText(name);
+        const auto map = audio::parseInputMap(routes.toStdString());
+        loading_ = true;
+        customCheck_->setChecked(map.has_value());
+        for (int i = 0; i < 6; ++i) populate(inputs_[i], map ? int((*map)[i]) : i + 1);
+        loading_ = false;
+        updateRows();
+    }
+
+    // Empty when automatic.
+    QString routes() const {
+        if (!customCheck_->isChecked()) return {};
+        QStringList selected;
+        for (const auto *input : inputs_) selected << input->currentData().toString();
+        return selected.join(',');
+    }
+
+    void noteSaved(const QString &routes) { routes_ = routes; }
+
+    void setLocked(bool locked) {
+        if (locked) stopMonitoring();
+        setEnabled(!locked);
+        // The stream has the device while live, so the per-input bars rest.
+        if (locked) status_->setText("Live: the level shows on the Microphone / input row above.");
+        else if (!monitorButton_->isChecked()) status_->setText({});
+    }
+
+    void stopMonitoring() {
+        if (monitorButton_ && monitorButton_->isChecked()) monitorButton_->setChecked(false);
+    }
+
+    // Keeps the device open for level display while the app is idle. A device
+    // that fails to open is tried again after a few seconds, not every tick.
+    void setAutoMonitor(bool on) {
+        if (!on) {
+            stopMonitoring();
+            return;
+        }
+        if (monitorButton_->isChecked() || deviceId_ == "none" || !isEnabled()) return;
+        if (failed_ && failedAt_.elapsed() < 5000) return;
+        failed_ = false;
+        monitorButton_->setChecked(true);
+    }
+
+  private:
+    void populate(QComboBox *input, int selected) {
+        const QSignalBlocker block(input);
+        input->clear();
+        input->addItem("None (silent)", 0);
+        const int count = knownChannels_ > 0 ? std::min(256, knownChannels_) : 32;
+        for (int channel = 1; channel <= count; ++channel) {
+            QString text = QString::number(channel);
+            if (size_t(channel) <= inputNames_.size()) {
+                const auto name = QString::fromStdString(inputNames_[channel - 1]);
+                if (!name.isEmpty()) text += " - " + name;
+            }
+            input->addItem(text, channel);
+        }
+        // A temporarily missing input must remain silent rather than move.
+        if (selected > count) input->addItem(QString("%1 - Unavailable").arg(selected), selected);
+        input->setCurrentIndex(std::max(0, input->findData(selected)));
+    }
+
+    void updateRows() {
+        const bool custom = customCheck_->isChecked();
+        for (int i = 0; i < 6; ++i) {
+            const bool visible = i < outputs_;
+            rowLabels_[i]->setText(outputs_ == 1 ? QString("Mono")
+                : outputs_ == 2 ? QString(i == 0 ? "Left" : "Right")
+                : QString("Channel %1").arg(i + 1));
+            rowLabels_[i]->setVisible(visible);
+            inputs_[i]->setAccessibleName("Device input sent as " + rowLabels_[i]->text());
+            levels_[i]->setAccessibleName("Input level for " + rowLabels_[i]->text());
+            inputs_[i]->setVisible(visible);
+            inputs_[i]->setEnabled(custom);
+            levels_[i]->setVisible(visible);
+        }
+        note_->setText(custom
+            ? QString("Each row sends exactly the device input you pick. None, or an input the device does not have, is silent.")
+            : outputs_ == 6
+                ? QString("Automatic: the first six device inputs are sent.")
+                : QString("Automatic: the device's own layout is used. A multi-input interface has all its inputs mixed together in stereo and mono."));
+    }
+
+    void setMonitoring(bool on) {
+        if (!on) {
+            refresh_.stop();
+            monitor_.StopCapture();
+            {
+                std::lock_guard lock(statusMutex_);
+                pending_.reset();
+            }
+            for (auto &peak : peaks_) peak = 0;
+            for (auto &square : squares_) square = 0;
+            for (auto *meter : levels_) meter->setValue(0);
+            monitorButton_->setText("Check levels");
+            status_->setText({});
+            if (onLevel) onLevel(0.0f, 0.0f);
+            return;
+        }
+        auto observe = [this](audio::StreamChunk &&chunk) {
+            if (!chunk.channels) return;
+            for (size_t ch = 0; ch < std::min<size_t>(chunk.channels, peaks_.size()); ++ch) {
+                float peak = 0;
+                double sum = 0;
+                size_t count = 0;
+                for (size_t i = ch; i < chunk.samples.size(); i += chunk.channels) {
+                    const float sample = chunk.samples[i];
+                    peak = std::max(peak, std::abs(sample));
+                    sum += static_cast<double>(sample) * sample;
+                    ++count;
+                }
+                if (peak > peaks_[ch].load()) peaks_[ch].store(peak);
+                const float square = count ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f;
+                if (square > squares_[ch].load()) squares_[ch].store(square);
+            }
+        };
+        auto report = [this](audio::InputState state, const audio::CaptureResult &result) {
+            std::lock_guard lock(statusMutex_);
+            pending_.emplace(state, result);
+        };
+        const auto result = deviceId_.isEmpty()
+            ? monitor_.StartDefaultEndpointStreamCapture(audio::DefaultAudioEndpoint::MultimediaInput, observe)
+            : monitor_.StartInputDeviceStreamCapture(deviceId_.toStdString(), observe, report);
+        if (!result.success) {
+            const QString error = QString::fromStdString(result.error);
+            monitorButton_->setChecked(false);
+            status_->setText(error.isEmpty() ? QString("Could not open the device.") : error);
+            failed_ = true;
+            failedAt_.start();
+            return;
+        }
+        applyFormat(result);
+        monitorButton_->setText("Stop checking");
+        refresh_.start(80);
+    }
+
+    void applyFormat(const audio::CaptureResult &result) {
+        rateMismatch_ = false;
+        knownChannels_ = int(result.channels);
+        inputNames_ = result.inputNames;
+        loading_ = true;
+        for (auto *input : inputs_) populate(input, input->currentData().toInt());
+        loading_ = false;
+        format_ = QString("%1 inputs at %2 Hz.").arg(result.channels).arg(result.sampleRate);
+        waiting_ = false;
+        lastSignal_.start();
+        status_->setText(format_);
+    }
+
+    void tick() {
+        {
+            std::lock_guard lock(statusMutex_);
+            if (pending_) {
+                const auto state = pending_->first;
+                const auto result = pending_->second;
+                pending_.reset();
+                if (state == audio::InputState::Reopened || state == audio::InputState::Resumed) {
+                    applyFormat(result);
+                } else if (state == audio::InputState::RateMismatch || state == audio::InputState::RateRecovered) {
+                    rateMismatch_ = state == audio::InputState::RateMismatch;
+                } else {
+                    waiting_ = true;
+                    status_->setText(state == audio::InputState::Reopening
+                        ? QString("The audio driver reset. Reopening the input...")
+                        : QString("The device stopped sending audio. Check the interface and its clock."));
+                }
+            }
+        }
+        bool selected = false;
+        std::array<float, 256> samples{};
+        std::array<float, 256> squares{};
+        for (size_t i = 0; i < peaks_.size(); ++i) samples[i] = peaks_[i].exchange(0);
+        for (size_t i = 0; i < squares_.size(); ++i) squares[i] = squares_[i].exchange(0);
+        const bool custom = customCheck_->isChecked();
+        float sentPeak = 0, sentSquare = 0;
+        for (int i = 0; i < 6; ++i) {
+            const int ch = custom ? inputs_[i]->currentData().toInt() : i + 1;
+            const float peak = ch > 0 && ch <= 256 ? samples[ch - 1] : 0;
+            selected |= ch != 0 && i < outputs_;
+            if (i < outputs_) {
+                sentPeak = std::max(sentPeak, peak);
+                if (ch > 0 && ch <= 256) sentSquare = std::max(sentSquare, squares[ch - 1]);
+            }
+            if (peak >= .001f) lastSignal_.restart();
+            levels_[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+        }
+        if (onLevel) onLevel(std::sqrt(sentSquare), sentPeak);
+        if (!waiting_) {
+            status_->setText(rateMismatch_ ? QString::fromUtf8(audio::AsioRateWarning)
+                : !selected ? QString("Every row is set to None.")
+                : lastSignal_.elapsed() >= 3000
+                    ? QString("No signal above -60 dB on these inputs.")
+                    : format_);
+        }
+        if (!monitor_.IsCapturing()) {
+            monitorButton_->setChecked(false);
+            status_->setText("The input was disconnected or changed. Trying again shortly.");
+            failed_ = true;
+            failedAt_.start();
+        }
+    }
+
+    QLabel *deviceLabel_ = nullptr;
+    QLabel *note_ = nullptr;
+    QLabel *status_ = nullptr;
+    QCheckBox *customCheck_ = nullptr;
+    QPushButton *monitorButton_ = nullptr;
+    std::array<QLabel *, 6> rowLabels_{};
+    std::array<QComboBox *, 6> inputs_{};
+    std::array<QProgressBar *, 6> levels_{};
+    QString deviceId_ = QStringLiteral("none");
+    QString deviceName_;
+    QString routes_;
+    QString format_;
+    int outputs_ = 2;
+    int knownChannels_ = 0;
+    std::vector<std::string> inputNames_;
+    bool loading_ = false;
+    bool waiting_ = false;
+    bool rateMismatch_ = false;
+    QElapsedTimer lastSignal_;
+    QTimer refresh_;
+    std::array<std::atomic<float>, 256> peaks_{};
+    std::array<std::atomic<float>, 256> squares_{};
+    bool failed_ = false;
+    QElapsedTimer failedAt_;
+    std::mutex statusMutex_;
+    std::optional<std::pair<audio::InputState, audio::CaptureResult>> pending_;
+    audio::WindowAudioCaptureCore monitor_; // last: stops before the state above is destroyed
+};
+
+// Fork: listens to the chosen computer sound while the app is idle, only to
+// drive the level meter. Nothing is sent or recorded.
+class IdleAppAudioMonitor final : public QObject {
+  public:
+    using Starter = std::function<audio::CaptureResult(audio::WindowAudioCaptureCore &,
+                                                       audio::WindowAudioCaptureCore::StreamCallback)>;
+
+    explicit IdleAppAudioMonitor(QObject *parent) : QObject(parent) {}
+    ~IdleAppAudioMonitor() override { stop(); }
+
+    // `key` names what is monitored; capture restarts only when it changes.
+    void ensure(const QString &key, const Starter &start) {
+        if (key == key_ && (key.isEmpty() || capture_.IsCapturing() || retry_.elapsed() < 3000)) return;
+        stop();
+        key_ = key;
+        if (key.isEmpty()) return;
+        retry_.start();
+        start(capture_, [this](audio::StreamChunk &&chunk) {
+            if (chunk.samples.empty()) return;
+            float peak = 0;
+            double sum = 0;
+            for (const float sample : chunk.samples) {
+                peak = std::max(peak, std::abs(sample));
+                sum += static_cast<double>(sample) * sample;
+            }
+            if (peak > peak_.load()) peak_.store(peak);
+            const float square = static_cast<float>(sum / static_cast<double>(chunk.samples.size()));
+            if (square > square_.load()) square_.store(square);
+        });
+    }
+
+    void stop() {
+        capture_.StopCapture();
+        key_.clear();
+        peak_ = 0;
+        square_ = 0;
+    }
+
+    void take(float &rms, float &peak) {
+        peak = peak_.exchange(0);
+        rms = std::sqrt(square_.exchange(0));
+    }
+
+  private:
+    QString key_;
+    QElapsedTimer retry_;
+    std::atomic<float> peak_{0};
+    std::atomic<float> square_{0};
+    audio::WindowAudioCaptureCore capture_; // last: stops before the state above is destroyed
+};
+#else
+class InputRoutingPanel final : public QGroupBox {};
+class IdleAppAudioMonitor final : public QObject {};
+#endif
 
 void setSensitiveFieldVisible(QLineEdit *input, QPushButton *toggle, bool visible, const QString &label) {
     if (!input || !toggle) {
@@ -1146,7 +1569,7 @@ void MainWindow::loadPersistedSettings() {
     restoreComboByData(audioChannelsSelect_, settings.value("audio/channels", 2));
     restoreComboByData(audioCodecSelect_, settings.value("audio/codec", "opus"));
     if (audioRedCheck_) audioRedCheck_->setChecked(settings.value("audio/red", true).toBool());
-    if (audioEncodingToggle_) audioEncodingToggle_->setChecked(false);
+    if (audioEncodingToggle_) audioEncodingToggle_->setChecked(true);
     updateAudioEncodingControls();
 
     const auto savedResolution = canonicalResolution(settings.value("video/resolution", "1280x720").toString());
@@ -1278,7 +1701,14 @@ void MainWindow::loadPersistedSettings() {
     rememberSourceCheck_->setChecked(settings.value("capture/rememberSource", false).toBool());
     for (int i = 0; i < 4; ++i) cropMargins_[i]->setValue(settings.value(QString("capture/crop%1").arg(i), 0).toInt());
 #endif
+#ifdef _WIN32
+    // Fork: settings saved by an older build may still hold the hidden
+    // "microphone as computer sound" choice. It is no longer offered; use Off.
+    if (audioSourceSelect_ && audioSourceSelect_->currentData().toString() == "default-microphone")
+        audioSourceSelect_->setCurrentIndex(std::max(0, audioSourceSelect_->findData("none")));
+#endif
     loadingPersistedSettings_ = false;
+    refreshInputRoutingPanel();
     resetOperatorHealthUi();
 }
 
@@ -1747,13 +2177,214 @@ void MainWindow::setupMenuBar() {
 }
 
 void MainWindow::setupUI() {
-    auto *content = new QWidget(this);
-    auto *layout = new QVBoxLayout(content);
-    layout->setSpacing(12);
-    layout->setContentsMargins(16, 16, 16, 16);
+    // Fork layout: tabbed pages and a fixed bottom bar. Controls keep their
+    // upstream names and wiring; only their placement changes.
+    auto *tabs = new QTabWidget(this);
+    tabs->setObjectName("mainTabs");
+    tabs->setDocumentMode(true);
+    // Switching tabs would otherwise focus the first field on the new page,
+    // and a focused number box changes value when the page is scrolled.
+    connect(tabs, &QTabWidget::currentChanged, this, [this, tabs](int index) {
+        QTimer::singleShot(0, tabs, [tabs] { tabs->tabBar()->setFocus(Qt::OtherFocusReason); });
+#ifdef _WIN32
+        // Level checking holds the audio device open; release it when the Audio tab is left.
+        if (inputRoutingPanel_ && index != 2) inputRoutingPanel_->stopMonitoring();
+#else
+        Q_UNUSED(index);
+#endif
+    });
+    const QString helpStyle = QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM);
+    auto makePage = [this, tabs](const QString &title) {
+        auto *page = new QWidget(this);
+        auto *pageLayout = new QVBoxLayout(page);
+        pageLayout->setSpacing(12);
+        pageLayout->setContentsMargins(16, 16, 16, 16);
+        auto *scroll = new QScrollArea(this);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(page);
+        tabs->addTab(scroll, title);
+        return pageLayout;
+    };
+    auto makeGroup = [this, helpStyle](QVBoxLayout *pageLayout, const QString &title, const QString &help = QString()) {
+        auto *box = new QGroupBox(title, this);
+        auto *boxLayout = new QVBoxLayout(box);
+        if (!help.isEmpty()) {
+            auto *helpLabel = new QLabel(help, box);
+            helpLabel->setWordWrap(true);
+            helpLabel->setStyleSheet(helpStyle);
+            boxLayout->addWidget(helpLabel);
+        }
+        auto *holder = new QWidget(box);
+        auto *form = new QFormLayout(holder);
+        form->setSpacing(8);
+        form->setContentsMargins(0, 0, 0, 0);
+        boxLayout->addWidget(holder);
+        pageLayout->addWidget(box);
+        return form;
+    };
+    // Rarely used settings: a group that starts closed. revealControl opens it when needed.
+    auto makeCollapsedGroup = [this, helpStyle](QVBoxLayout *pageLayout, const QString &title, const QString &help) {
+        auto *toggle = new QToolButton(this);
+        toggle->setObjectName("collapsibleToggle");
+        toggle->setText(title);
+        toggle->setCheckable(true);
+        toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        toggle->setArrowType(Qt::RightArrow);
+        toggle->setCursor(Qt::PointingHandCursor);
+        toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        auto *body = new QGroupBox(this);
+        body->setProperty("forkCollapsible", true);
+        body->setProperty("forkToggle", QVariant::fromValue<QObject *>(toggle));
+        auto *bodyLayout = new QVBoxLayout(body);
+        auto *helpLabel = new QLabel(help, body);
+        helpLabel->setWordWrap(true);
+        helpLabel->setStyleSheet(helpStyle);
+        bodyLayout->addWidget(helpLabel);
+        auto *holder = new QWidget(body);
+        auto *form = new QFormLayout(holder);
+        form->setSpacing(8);
+        form->setContentsMargins(0, 0, 0, 0);
+        bodyLayout->addWidget(holder);
+        body->hide();
+        connect(toggle, &QToolButton::toggled, body, [toggle, body](bool open) {
+            toggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+            body->setVisible(open);
+        });
+        pageLayout->addWidget(toggle);
+        pageLayout->addWidget(body);
+        return form;
+    };
+    // A field with one visible line of explanation under it.
+    auto withHelp = [this, helpStyle](QWidget *field, const QString &text) -> QWidget * {
+        auto *wrap = new QWidget(this);
+        auto *wrapLayout = new QVBoxLayout(wrap);
+        wrapLayout->setContentsMargins(0, 0, 0, 0);
+        wrapLayout->setSpacing(2);
+        wrapLayout->addWidget(field);
+        auto *helpLabel = new QLabel(text, wrap);
+        helpLabel->setWordWrap(true);
+        helpLabel->setStyleSheet(helpStyle);
+        wrapLayout->addWidget(helpLabel);
+        return wrap;
+    };
+
+    // Labelled row with help text; the label stays the field's buddy so the
+    // field keeps its accessible name.
+    auto addHelpRow = [this, withHelp](QFormLayout *form, const QString &labelText, QWidget *field, const QString &help) {
+        auto *label = new QLabel(labelText, this);
+        label->setBuddy(field);
+        if (field->accessibleName().isEmpty()) field->setAccessibleName(labelText);
+        form->addRow(label, withHelp(field, help));
+    };
+
+    auto *layout = makePage("Stream");
+    auto *videoPage = makePage("Video");
+    auto *audioPage = makePage("Audio");
+    auto *networkPage = makePage("Network");
+    auto *statsPage = makePage("Statistics");
+
+    // Stream page: source on the left; preview, destination and audio on the right.
+    auto *streamColumns = new QHBoxLayout();
+    streamColumns->setSpacing(12);
+    layout->addLayout(streamColumns, 1);
+    auto *sourceBox = new QGroupBox("1   Source", this);
+    auto *sourceColumn = new QVBoxLayout(sourceBox);
+    auto *rightColumn = new QVBoxLayout();
+    rightColumn->setSpacing(12);
+    auto *leftColumn = new QVBoxLayout();
+    leftColumn->setSpacing(12);
+    leftColumn->addWidget(sourceBox, 1);
+    streamColumns->addLayout(leftColumn, 5);
+    streamColumns->addLayout(rightColumn, 5);
+    auto *sendBox = new QGroupBox("3   Send to", this);
+    auto *sendColumn = new QVBoxLayout(sendBox);
+    auto *sendTopHolder = new QWidget(sendBox);
+    auto *sendTopForm = new QFormLayout(sendTopHolder);
+    sendTopForm->setContentsMargins(0, 0, 0, 0);
+    auto *sendHolder = new QWidget(sendBox);
+    auto *sendForm = new QFormLayout(sendHolder);
+    sendForm->setContentsMargins(0, 0, 0, 0);
+    sendForm->setSpacing(8);
+    auto *audioBox = new QGroupBox("2   Audio", this);
+    auto *audioCard = new QHBoxLayout(audioBox);
+    leftColumn->addWidget(audioBox);
+
+    auto *pictureForm = makeGroup(videoPage, "Picture and quality");
+    auto *encoderForm = makeGroup(videoPage, "Encoder");
+    auto *ffmpegForm = makeCollapsedGroup(videoPage, "FFmpeg options",
+        "Only used by the FFmpeg NVENC and Quick Sync encoders, the experimental codecs and transparency. The bundled FFmpeg is found automatically.");
+    auto *alphaForm = makeCollapsedGroup(videoPage, "Transparency",
+        "For avatar and overlay sources with a transparent background. Leave alone for normal game or app capture.");
+    auto *mixerBox = new QGroupBox("Sources", this);
+    auto *audioGrid = new QGridLayout(mixerBox);
+    audioPage->addWidget(mixerBox);
+#ifdef _WIN32
+    inputRoutingPanel_ = new InputRoutingPanel(this);
+    inputRoutingPanel_->hide();
+    audioPage->addWidget(inputRoutingPanel_);
+    inputRoutingPanel_->onChanged = [this] {
+        if (loadingPersistedSettings_ || !microphoneDeviceSelect_) return;
+        const QString id = microphoneDeviceSelect_->currentData().toString();
+        if (id == "none") return;
+        const QString routes = inputRoutingPanel_->routes();
+        if (routes.isEmpty()) inputRoutes_.remove(id);
+        else inputRoutes_.insert(id, routes);
+        inputRoutingPanel_->noteSaved(routes);
+        savePersistedSettings();
+    };
+    inputRoutingPanel_->onLevel = [this](float rms, float peak) {
+        idleMicRms_ = rms;
+        idleMicPeak_ = peak;
+    };
+    idleAppMonitor_ = new IdleAppAudioMonitor(this);
+    auto *idleMeterTimer = new QTimer(this);
+    connect(idleMeterTimer, &QTimer::timeout, this, &MainWindow::updateIdleMeters);
+    idleMeterTimer->start(120);
+#endif
+    auto *audioQualityForm = makeGroup(audioPage, "Audio quality");
+    auto *connectionForm = makeGroup(networkPage, "Connection");
+    auto *lossForm = makeGroup(networkPage, "Delay and packet loss",
+        "All off by default. Each one trades something; turn on only what you need.");
+    auto *viewersForm = makeGroup(networkPage, "Viewers and room");
+    auto *remoteForm = makeCollapsedGroup(networkPage, "Remote control",
+        "Lets a VDO.Ninja director adjust this stream while you are live.");
+
+    // Bottom bar: always visible, whatever tab is open.
+    auto *bottomBar = new QFrame(this);
+    bottomBar->setObjectName("bottomBar");
+    auto *barLayout = new QHBoxLayout(bottomBar);
+    barLayout->setContentsMargins(16, 10, 16, 10);
+    barLayout->setSpacing(16);
+    auto *barStatus = new QVBoxLayout();
+    barStatus->setSpacing(2);
+    barLayout->addLayout(barStatus, 1);
+    auto *barSummary = new QLabel(this);
+    barSummary->setObjectName("barSummaryLabel");
+    barSummary->setTextFormat(Qt::PlainText);
+    barSummary->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT));
+    auto *barMixColumn = new QVBoxLayout();
+    barMixColumn->setSpacing(2);
+    auto *barMixTitle = new QLabel("Mix", this);
+    barMixTitle->setStyleSheet(helpStyle);
+    auto *barMeter = new QProgressBar(this);
+    barMeter->setObjectName("barAudioMeter");
+    barMeter->setAccessibleName("Mixed output audio level");
+    barMeter->setRange(0, 100);
+    barMeter->setTextVisible(false);
+    barMeter->setFixedSize(150, 10);
+    barMeter->setToolTip("Level of the mixed sound being sent to viewers.");
+    barMixColumn->addStretch();
+    barMixColumn->addWidget(barMixTitle);
+    barMixColumn->addWidget(barMeter);
+    barMixColumn->addStretch();
+    barLayout->addLayout(barMixColumn);
+    auto *barButtons = new QHBoxLayout();
+    barButtons->setSpacing(8);
+    barLayout->addLayout(barButtons);
 
     auto *sourceLayout = new QHBoxLayout();
-    auto *sourceLabel = new QLabel("Video Source", this);
+    auto *sourceLabel = new QLabel("Capture", this);
     sourceLabel->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
     sourceModeSelect_ = new QComboBox(this);
     sourceModeSelect_->setObjectName("sourceModeSelect");
@@ -1762,7 +2393,7 @@ void MainWindow::setupUI() {
 #ifdef __linux__
         sourceModeSelect_->addItem("Window / Desktop", QVariant("window"));
 #else
-        sourceModeSelect_->addItem("Window", QVariant("window"));
+        sourceModeSelect_->addItem("Application window", QVariant("window"));
 #endif
         if (platform::capabilities().cameraCapture) sourceModeSelect_->addItem("Camera / Webcam", QVariant("camera"));
         if (platform::capabilities().spoutCapture) sourceModeSelect_->addItem("Spout2 (avatar apps)", QVariant("spout"));
@@ -1896,7 +2527,7 @@ void MainWindow::setupUI() {
     });
     sourceLayout->addWidget(permissionButton);
 #endif
-    layout->addLayout(sourceLayout);
+    sourceColumn->addLayout(sourceLayout);
 
     cameraOptionsPanel_ = new QWidget(this);
     cameraOptionsPanel_->setObjectName("cameraOptionsPanel");
@@ -1933,17 +2564,35 @@ void MainWindow::setupUI() {
         "Requested camera frame rate. If the camera does not offer this exact rate, Game Capture uses the closest supported rate.");
     installComboWheelGuard(cameraFpsSelect_);
     cameraFpsLabel->setBuddy(cameraFpsSelect_);
+    connect(cameraResolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { populateCameraFps(); });
+    connect(cameraFpsSelect_, QOverload<int>::of(&QComboBox::activated), this,
+            [this](int) { cameraFpsPicked_ = true; });
+    connect(sourceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (cameraModeWarning_ && sourceModeSelect_->currentData().toString() != "camera") cameraModeWarning_->setVisible(false);
+    });
 
     cameraOptionsLayout->addWidget(cameraResolutionLabel);
     cameraOptionsLayout->addWidget(cameraResolutionSelect_, 1);
     cameraOptionsLayout->addWidget(cameraFpsLabel);
     cameraOptionsLayout->addWidget(cameraFpsSelect_, 1);
     cameraOptionsPanel_->setVisible(false);
-    layout->addWidget(cameraOptionsPanel_);
+    sourceColumn->addWidget(cameraOptionsPanel_);
+    cameraModeWarning_ = new QLabel(this);
+    cameraModeWarning_->setObjectName("cameraModeWarning");
+    cameraModeWarning_->setWordWrap(true);
+    cameraModeWarning_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(COLOR_YELLOW));
+    cameraModeWarning_->setVisible(false);
+    sourceColumn->addWidget(cameraModeWarning_);
+    // The camera's list is read again when this window comes back to the front, so a
+    // virtual camera whose program was started meanwhile shows its real sizes.
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive && sourceModeSelect_ &&
+            sourceModeSelect_->currentData().toString() == "camera" && !selectedWindowId_.isEmpty())
+            refreshCameraModes(selectedWindowId_);
+    });
 
-    auto *microphoneLayout = new QHBoxLayout();
-    auto *microphoneLabel = new QLabel("Microphone / Input", this);
-    microphoneLabel->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
+    auto *microphoneLabel = new QLabel("Microphone / input", this);
     microphoneDeviceSelect_ = new QComboBox(this);
     microphoneDeviceSelect_->setObjectName("microphoneDeviceSelect");
     microphoneDeviceSelect_->setAccessibleName("Microphone or input device");
@@ -1952,25 +2601,19 @@ void MainWindow::setupUI() {
     refreshMicrophoneDevices();
     installComboWheelGuard(microphoneDeviceSelect_);
     microphoneLabel->setBuddy(microphoneDeviceSelect_);
-    microphoneLayout->addWidget(microphoneLabel);
-    microphoneLayout->addWidget(microphoneDeviceSelect_, 1);
     microphoneMuteButton_ = new QPushButton("Mute", this);
     microphoneMuteButton_->setObjectName("microphoneMuteButton");
     microphoneMuteButton_->setAccessibleName("Mute microphone");
     microphoneMuteButton_->setCheckable(true);
     microphoneMuteButton_->setEnabled(false);
     microphoneMuteButton_->setToolTip("Mute or unmute only the microphone while live. Game/app audio continues.");
-    microphoneLayout->addWidget(microphoneMuteButton_);
     connect(microphoneMuteButton_, &QPushButton::toggled, this, [this](bool muted) {
         microphoneMuteButton_->setText(muted ? "Unmute" : "Mute");
         microphoneMuteButton_->setAccessibleName(muted ? "Unmute microphone" : "Mute microphone");
         if (core_) core_->setMicrophoneMuted(muted);
         savePersistedSettings();
     });
-    layout->addLayout(microphoneLayout);
 
-    auto *captureSplitter = new QSplitter(Qt::Horizontal, this);
-    captureSplitter->setChildrenCollapsible(false);
 
     // Window list widget
     windowListWidget_ = new WindowListWidget(this);
@@ -1978,27 +2621,26 @@ void MainWindow::setupUI() {
     connect(windowListWidget_, &WindowListWidget::windowSelected, this, &MainWindow::onWindowSelected);
     connect(windowListWidget_, &WindowListWidget::refreshRequested, this, &MainWindow::onRefreshWindows);
     connect(windowListWidget_, &WindowListWidget::autoRefreshRequested, this, &MainWindow::onAutoRefreshWindows);
-    captureSplitter->addWidget(windowListWidget_);
+    sourceColumn->addWidget(windowListWidget_, 1);
 
     // Selected window preview
-    auto *previewFrame = new QFrame(this);
-    previewFrame->setObjectName("previewFrame");
+    // Fork: the preview is a card like the others, and takes the spare height of the column.
+    auto *previewFrame = new QGroupBox("Preview", this);
+    previewFrame->setObjectName("previewCard");
     previewFrame->setMinimumWidth(280);
     auto *previewLayout = new QVBoxLayout(previewFrame);
-    previewLayout->setContentsMargins(8, 8, 8, 8);
     previewLayout->setSpacing(4);
-    auto *previewTitle = new QLabel("Selected Source Preview", this);
-    previewTitle->setStyleSheet(QString("color: %1; font-weight: bold;").arg(COLOR_TEXT_DIM));
-    previewLayout->addWidget(previewTitle);
 
     previewLabel_ = new QLabel("Select a window to see live preview", this);
     previewLabel_->setObjectName("selectedPreview");
     previewLabel_->setAccessibleName("Selected source preview");
     previewLabel_->setAlignment(Qt::AlignCenter);
     previewLabel_->setMinimumHeight(150);
-    previewLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    previewLabel_->setStyleSheet("background-color: #0a141e; border: 1px solid #263443; border-radius: 6px;");
-    previewLayout->addWidget(previewLabel_);
+    // Ignored: a QLabel showing a pixmap otherwise asks for the pixmap's own
+    // size, so the preview could neither grow nor shrink with the window.
+    previewLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    previewLabel_->setStyleSheet(QString("background-color: #05090d; border: none; border-radius: 6px; color: %1;").arg(COLOR_TEXT_DIM));
+    previewLayout->addWidget(previewLabel_, 1);
 #ifdef __linux__
     windowPreviewButton_ = new QPushButton("Preview window", this);
     windowPreviewButton_->setObjectName("windowPreviewButton");
@@ -2008,27 +2650,15 @@ void MainWindow::setupUI() {
     connect(windowPreviewButton_, &QPushButton::clicked, this, &MainWindow::onWindowPreviewClicked);
     previewLayout->addWidget(windowPreviewButton_);
 #endif
-    captureSplitter->addWidget(previewFrame);
-
-    captureSplitter->setStretchFactor(0, 5);
-    captureSplitter->setStretchFactor(1, 4);
-    captureSplitter->setSizes({540, 420});
-    layout->addWidget(captureSplitter);
-
-    // Separator
-    auto *sep1 = new QFrame(this);
-    sep1->setFrameShape(QFrame::HLine);
-    sep1->setStyleSheet("background-color: #333;");
-    layout->addWidget(sep1);
-
-    auto *heroTitle = new QLabel("Game Capture Live", this);
-    heroTitle->setStyleSheet(QString("color: %1; font-size: 18px; font-weight: 700;").arg(COLOR_TEXT));
-    layout->addWidget(heroTitle);
+    rightColumn->addWidget(previewFrame, 1);
+    sendBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    rightColumn->addWidget(sendBox);
 
     auto *heroSubTitle = heroSubtitle_ = new QLabel("Select a video source, paste a Stream ID or VDO URL, then go live.", this);
     heroSubTitle->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     heroSubTitle->setWordWrap(true);
-    layout->addWidget(heroSubTitle);
+    sendColumn->addWidget(heroSubTitle);
+    sendColumn->addWidget(sendTopHolder);
 
     // Basic settings form
     vdoTargetPanel_ = new QWidget(this);
@@ -2040,13 +2670,14 @@ void MainWindow::setupUI() {
     streamIdInput_ = new QLineEdit(this);
     streamIdInput_->setObjectName("streamIdInput");
     streamIdInput_->setAccessibleName("Stream ID or VDO.Ninja URL");
-    streamIdInput_->setPlaceholderText("Stream ID or VDO.Ninja URL (push/view)");
-    basicForm->addRow("Stream / URL", streamIdInput_);
+    streamIdInput_->setPlaceholderText("Paste a VDO.Ninja link, or type a stream ID");
+    basicForm->addRow("Stream ID or link", streamIdInput_);
 
     passwordInput_ = new QLineEdit(this);
     passwordInput_->setObjectName("passwordInput");
     passwordInput_->setAccessibleName("Stream password");
-    passwordInput_->setPlaceholderText("Password (leave blank for default, 'false' to disable)");
+    passwordInput_->setPlaceholderText("Optional. Blank uses the default.");
+    passwordInput_->setToolTip("Leave blank for the VDO.Ninja default password. Type false to turn encryption off.");
     if (auto *passwordRow = wrapSensitiveLineEdit(passwordInput_, &passwordRevealButton_, "password", this)) {
         if (passwordRevealButton_) {
             passwordRevealButton_->setObjectName("passwordRevealButton");
@@ -2057,27 +2688,29 @@ void MainWindow::setupUI() {
     }
     vdoTargetLayout->addLayout(basicForm);
 
-    auto *urlHint = new QLabel("Tip: paste a full VDO URL and Game Capture auto-uses stream/room/password.", this);
+    auto *urlHint = new QLabel("Pasting a full VDO.Ninja link fills in the stream ID, room and password.", this);
     urlHint->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     urlHint->setWordWrap(true);
     vdoTargetLayout->addWidget(urlHint);
-    layout->addWidget(vdoTargetPanel_);
+    sendColumn->addWidget(vdoTargetPanel_);
+    sendColumn->addWidget(sendHolder);
     outputSummaryLabel_ = new QLabel(this);
     outputSummaryLabel_->setObjectName("outputSummaryLabel");
     outputSummaryLabel_->setTextFormat(Qt::PlainText);
     outputSummaryLabel_->setWordWrap(true);
     outputSummaryLabel_->hide();
-    layout->addWidget(outputSummaryLabel_);
+    sendColumn->addWidget(outputSummaryLabel_);
 
     advancedToggle_ = new QCheckBox("Show advanced settings", this);
     advancedToggle_->setObjectName("advancedToggle");
     advancedToggle_->setChecked(false);
     advancedToggle_->setProperty("locked", false);
     advancedToggle_->setCursor(Qt::PointingHandCursor);
-    layout->addWidget(advancedToggle_);
+    advancedToggle_->hide();
 
     advancedPanel_ = new QWidget(this);
     auto *advancedForm = advancedForm_ = new QFormLayout(advancedPanel_);
+    Q_UNUSED(advancedForm);
     advancedForm->setSpacing(8);
 #ifdef __linux__
     showCursorCheck_ = new QCheckBox("Show cursor", this);
@@ -2124,7 +2757,6 @@ void MainWindow::setupUI() {
     });
     advancedForm->addRow(retryAudioButton_);
 #endif
-    layout->addWidget(advancedPanel_);
     advancedPanel_->setVisible(false);
     connect(advancedToggle_, &QCheckBox::toggled, this, &MainWindow::onAdvancedToggleChanged);
     connect(advancedToggle_, &QCheckBox::clicked, this, [this](bool) {
@@ -2153,11 +2785,11 @@ void MainWindow::setupUI() {
     outputSelect_->addItem("UDP / MPEG-TS (LAN)", "udp");
     outputSelect_->addItem("RIST", "rist");
     installComboWheelGuard(outputSelect_);
-    advancedForm->addRow("Output", outputSelect_);
+    sendTopForm->addRow("Destination", outputSelect_);
     audioOnlyCheck_ = new QCheckBox("Audio only", this);
     audioOnlyCheck_->setObjectName("chunkcastAudioOnly");
     audioOnlyCheck_->setToolTip("Publish the selected audio mix without a video track.");
-    advancedForm->addRow(audioOnlyCheck_);
+    sendForm->addRow(audioOnlyCheck_);
     audioOnlyCheck_->hide();
     connect(audioOnlyCheck_, &QCheckBox::toggled, this, [this] {
         updateOutputControls();
@@ -2168,12 +2800,12 @@ void MainWindow::setupUI() {
     chunkcastRecoveryCheck_->setObjectName("chunkcastExtendedRecovery");
     chunkcastRecoveryCheck_->setToolTip("Keep unsent media during short interruptions. Viewers may pause longer "
                                         "but skip less of the broadcast.");
-    advancedForm->addRow(chunkcastRecoveryCheck_);
+    sendForm->addRow(chunkcastRecoveryCheck_);
     chunkcastRecoveryCheck_->hide();
     outputPanel_ = new QWidget(this);
     outputPanel_->setObjectName("outputPanel");
     outputForm_ = new QFormLayout(outputPanel_);
-    outputForm_->setContentsMargins(12, 0, 0, 0);
+    outputForm_->setContentsMargins(0, 0, 0, 0);
     outputUrlInput_ = new QLineEdit(this);
     outputUrlInput_->setObjectName("outputUrlInput");
     outputUrlInput_->setAccessibleName("Output URL");
@@ -2195,7 +2827,7 @@ void MainWindow::setupUI() {
     outputForm_->addRow("SRT latency", outputLatencySpin_);
     outputHelp_ = new QLabel(this); outputHelp_->setWordWrap(true);
     outputForm_->addRow(outputHelp_);
-    advancedForm->addRow(outputPanel_);
+    sendForm->addRow(outputPanel_);
     outputPanel_->hide();
 #ifdef __linux__
     outputProfileStatus_ = new QLabel(this);
@@ -2211,12 +2843,12 @@ void MainWindow::setupUI() {
     roomInput_->setPlaceholderText("Room ID (optional)");
     roomInput_->setToolTip(
         "Room mode can route non-scene viewers to a lower-quality tier for bandwidth compatibility. Use the room-quality toggle below to disable that behavior.");
-    advancedForm->addRow("Room", roomInput_);
+    sendForm->addRow("Room", roomInput_);
 
     labelInput_ = new QLineEdit(this);
     labelInput_->setObjectName("streamLabelInput");
-    labelInput_->setPlaceholderText("Stream label (optional)");
-    advancedForm->addRow("Label", labelInput_);
+    labelInput_->setPlaceholderText("Name shown to the receiving side (optional)");
+    sendForm->addRow("Label", labelInput_);
 
     resolutionSelect_ = new QComboBox(this);
     resolutionSelect_->setObjectName("resolutionSelect");
@@ -2235,7 +2867,7 @@ void MainWindow::setupUI() {
     resolutionSelect_->addItem("720x1280", QVariant("720x1280"));
     resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1280x720"));
     installComboWheelGuard(resolutionSelect_);
-    advancedForm->addRow("Resolution", resolutionSelect_);
+    addHelpRow(pictureForm, "Resolution", resolutionSelect_, "Size of the picture sent to viewers. Pick a preset or type width x height, for example 2560x1440.");
 
     fpsSelect_ = new QComboBox(this);
     fpsSelect_->setObjectName("fpsSelect");
@@ -2243,7 +2875,7 @@ void MainWindow::setupUI() {
     fpsSelect_->addItem("30", QVariant(30));
     fpsSelect_->setCurrentIndex(fpsSelect_->findData(versus::defaults::VideoFps));
     installComboWheelGuard(fpsSelect_);
-    advancedForm->addRow("FPS", fpsSelect_);
+    pictureForm->addRow("Frame rate", fpsSelect_);
 
     bitrateSelect_ = new QComboBox(this);
     bitrateSelect_->setObjectName("bitrateSelect");
@@ -2258,7 +2890,7 @@ void MainWindow::setupUI() {
     installComboWheelGuard(bitrateSelect_);
     connect(bitrateSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onBitratePresetChanged);
-    advancedForm->addRow("Bitrate Preset", bitrateSelect_);
+    addHelpRow(pictureForm, "Video bitrate", bitrateSelect_, "Higher looks better and needs more upload speed. Choose Custom to type a value.");
 
     customBitrateSpin_ = new QSpinBox(this);
     customBitrateSpin_->setObjectName("customBitrateSpin");
@@ -2267,7 +2899,7 @@ void MainWindow::setupUI() {
     customBitrateSpin_->setSuffix(" kbps");
     customBitrateSpin_->setEnabled(false);
     installSpinWheelGuard(customBitrateSpin_);
-    advancedForm->addRow("Custom Bitrate", customBitrateSpin_);
+    pictureForm->addRow("Custom bitrate", customBitrateSpin_);
 
     viewerLimitSpin_ = new QSpinBox(this);
     viewerLimitSpin_->setObjectName("viewerLimitSpin");
@@ -2275,7 +2907,7 @@ void MainWindow::setupUI() {
     viewerLimitSpin_->setValue(10);
     viewerLimitSpin_->setSuffix(" viewers");
     installSpinWheelGuard(viewerLimitSpin_);
-    advancedForm->addRow("Max Viewers", viewerLimitSpin_);
+    addHelpRow(viewersForm, "Viewer limit", viewerLimitSpin_, "The most viewers that can connect at the same time.");
 
     auto *roomQualityField = new QWidget(this);
     auto *roomQualityLayout = new QVBoxLayout(roomQualityField);
@@ -2283,7 +2915,7 @@ void MainWindow::setupUI() {
     roomQualityLayout->setSpacing(2);
 
     roomModeLqCheck_ = new QCheckBox(
-        "Use 640x360 for room guests/directors/viewers",
+        "Send 640x360 to room guests and directors",
         roomQualityField);
     roomModeLqCheck_->setObjectName("roomModeLqCheck");
     roomModeLqCheck_->setChecked(true);
@@ -2307,40 +2939,48 @@ void MainWindow::setupUI() {
     roomModeLqAvailabilityLabel_->hide();
     roomQualityLayout->addWidget(roomModeLqAvailabilityLabel_);
 
-    advancedForm->addRow("Room Quality", roomQualityField);
+    viewersForm->addRow("Room guests", roomQualityField);
 
     iceModeSelect_ = new QComboBox(this);
     iceModeSelect_->setObjectName("iceModeSelect");
-    iceModeSelect_->addItem("Auto with TURN fallback (Recommended)", QVariant("all"));
-    iceModeSelect_->addItem("Direct STUN", QVariant("stun-only"));
-    iceModeSelect_->addItem("Relay Only", QVariant("relay"));
-    iceModeSelect_->addItem("Host Only (LAN)", QVariant("host-only"));
+    iceModeSelect_->addItem("Automatic: direct, then relay (recommended)", QVariant("all"));
+    iceModeSelect_->addItem("Direct only", QVariant("stun-only"));
+    iceModeSelect_->addItem("Relay only", QVariant("relay"));
+    iceModeSelect_->addItem("Local network only", QVariant("host-only"));
     iceModeSelect_->setToolTip(
         "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");
     installComboWheelGuard(iceModeSelect_);
-    advancedForm->addRow("ICE Mode", iceModeSelect_);
+    addHelpRow(connectionForm, "Connection mode", iceModeSelect_, "How this PC reaches viewers. Automatic tries a direct connection first and uses a relay server only if that fails.");
 
     audioSourceSelect_ = new QComboBox(this);
     audioSourceSelect_->setObjectName("audioSourceSelect");
     if (platform::capabilities().audioCapture) {
-        audioSourceSelect_->addItem("Selected window/app audio", QVariant("selected-window"));
+        audioSourceSelect_->addItem("Sound of the captured window", QVariant("selected-window"));
 #ifdef __linux__
         audioSourceSelect_->addItem("System audio (all apps)", QVariant("default-output"));
         audioSourceSelect_->addItem("Communications output (selected device)", QVariant("communications-output"));
 #else
-        audioSourceSelect_->addItem(platform::capabilities().communicationsAudioCapture ? "Default output mix" : "System audio (all apps)", QVariant("default-output"));
+        audioSourceSelect_->addItem(platform::capabilities().communicationsAudioCapture ? "All system sound" : "System audio (all apps)", QVariant("default-output"));
         if (platform::capabilities().communicationsAudioCapture)
-            audioSourceSelect_->addItem("Communications output (VOIP)", QVariant("communications-output"));
+            audioSourceSelect_->addItem("Voice chat output (communications device)", QVariant("communications-output"));
 #endif
         if (platform::capabilities().microphoneCapture)
             audioSourceSelect_->addItem("Selected microphone/input", QVariant("default-microphone"));
     }
-    audioSourceSelect_->addItem("No audio", QVariant("none"));
+    audioSourceSelect_->addItem("Off", QVariant("none"));
+#ifdef _WIN32
+    // Fork: the input has its own row, so it is not also offered here. The entry
+    // stays in the model for saved profiles and the engine, hidden from the list.
+    // This also removes the way to start the Windows default microphone by accident.
+    if (auto *sourceView = qobject_cast<QListView *>(audioSourceSelect_->view())) {
+        const int inputEntry = audioSourceSelect_->findData("default-microphone");
+        if (inputEntry >= 0) sourceView->setRowHidden(inputEntry, true);
+    }
+#endif
     audioSourceSelect_->setToolTip(platform::capabilities().communicationsAudioCapture
         ? "Use Communications output for VOIP-style games, or Selected microphone/input for the device chosen above."
         : "Selected app audio includes its child processes and other windows. Default output mix shares audio from all apps.");
     installComboWheelGuard(audioSourceSelect_);
-    advancedForm->addRow("Audio Source", audioSourceSelect_);
 #ifdef __linux__
     audioSourceSelect_->setToolTip("Selected app audio includes its playback streams and child processes. On Wayland, choose the Audio app explicitly. System audio shares all apps on the selected output.");
     auto *audioApplicationPanel = new QWidget(this);
@@ -2383,18 +3023,19 @@ void MainWindow::setupUI() {
 
 
     audioEncodingToggle_ = new QCheckBox("Audio encoding", this);
+    audioEncodingToggle_->hide();
     audioEncodingToggle_->setObjectName("audioEncodingToggle");
     audioEncodingToggle_->setToolTip("Expand optional codec, bitrate and channel settings.");
-    advancedForm->addRow(audioEncodingToggle_);
     audioEncodingPanel_ = new QWidget(this);
     audioEncodingPanel_->setObjectName("audioEncodingPanel");
     auto *audioEncodingForm = audioEncodingForm_ = new QFormLayout(audioEncodingPanel_);
-    audioEncodingForm->setContentsMargins(12, 0, 0, 0);
-    advancedForm->addRow(audioEncodingPanel_);
-    audioEncodingPanel_->hide();
+    audioEncodingForm->setContentsMargins(0, 0, 0, 0);
+    audioQualityForm->addRow(audioEncodingPanel_);
     connect(audioEncodingToggle_, &QCheckBox::toggled, this, [this](bool show) {
         setFormRowVisible(advancedForm_, audioEncodingPanel_, show);
     });
+    // Fork: the audio quality group is always open, so the toggle stays checked.
+    audioEncodingToggle_->setChecked(true);
     audioCodecSelect_ = new QComboBox(this);
     audioCodecSelect_->setObjectName("audioCodecSelect");
     audioCodecSelect_->addItem("Opus (48 kHz)", "opus");
@@ -2433,13 +3074,6 @@ void MainWindow::setupUI() {
         "Compatible viewers receive six channels; other viewers receive a stereo mix. Changes apply on the next stream.");
     installComboWheelGuard(audioChannelsSelect_);
     audioEncodingForm->addRow("Channels", audioChannelsSelect_);
-#ifdef _WIN32
-    inputRoutingButton_ = new QPushButton("Route inputs and check levels...", this);
-    inputRoutingButton_->setObjectName("inputRoutingButton");
-    inputRoutingButton_->setToolTip("Select a microphone or ASIO interface above, then map its inputs to six channels.");
-    audioEncodingForm->addRow(inputRoutingButton_);
-    connect(inputRoutingButton_, &QPushButton::clicked, this, &MainWindow::editInputRouting);
-#endif
     audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
     audioRedCheck_->setObjectName("audioRedCheck");
     audioRedCheck_->setToolTip("Repeats the previous Opus packet when it fits. Roughly doubles audio bandwidth. "
@@ -2479,7 +3113,6 @@ void MainWindow::setupUI() {
     primaryAudioGainSpin_->setSuffix("%");
     primaryAudioGainSpin_->setToolTip("Applies gain to the selected game/app audio before mixing.");
     installSpinWheelGuard(primaryAudioGainSpin_);
-    advancedForm->addRow("Game Audio Gain", primaryAudioGainSpin_);
 
     microphoneAudioGainSpin_ = new QSpinBox(this);
     microphoneAudioGainSpin_->setObjectName("microphoneAudioGainSpin");
@@ -2488,20 +3121,18 @@ void MainWindow::setupUI() {
     microphoneAudioGainSpin_->setSuffix("%");
     microphoneAudioGainSpin_->setToolTip("Applies gain to the added microphone/input before mixing.");
     installSpinWheelGuard(microphoneAudioGainSpin_);
-    advancedForm->addRow("Mic Gain", microphoneAudioGainSpin_);
 
-    audioLimiterCheck_ = new QCheckBox("Limit mixed output", this);
+    audioLimiterCheck_ = new QCheckBox("Limiter (prevents clipping)", this);
     audioLimiterCheck_->setObjectName("audioLimiterCheck");
     audioLimiterCheck_->setChecked(true);
     audioLimiterCheck_->setToolTip("Soft-limits combined game/app and microphone audio before Opus encoding.");
-    advancedForm->addRow("Audio Limiter", audioLimiterCheck_);
 
-    remoteControlCheck_ = new QCheckBox("Enable director control via data channel", this);
+    remoteControlCheck_ = new QCheckBox("Let a VDO.Ninja director change my bitrate and resolution", this);
     remoteControlCheck_->setObjectName("remoteControlCheck");
     remoteControlCheck_->setChecked(false);
     remoteControlCheck_->setToolTip(
         "Allows a trusted VDO.Ninja director to request bitrate or resolution changes over the data channel while you are live.");
-    advancedForm->addRow("Remote Control", remoteControlCheck_);
+    remoteForm->addRow(withHelp(remoteControlCheck_, "Only while you are live, and only for a director who has the control token."));
 
     remoteControlTokenInput_ = new QLineEdit(this);
     remoteControlTokenInput_->setObjectName("remoteControlTokenInput");
@@ -2513,9 +3144,9 @@ void MainWindow::setupUI() {
             remoteControlTokenRevealButton_->setObjectName("remoteControlTokenRevealButton");
             remoteControlTokenRevealButton_->setEnabled(false);
         }
-        advancedForm->addRow("Control Token", remoteTokenRow);
+        remoteForm->addRow("Control token", remoteTokenRow);
     } else {
-        advancedForm->addRow("Control Token", remoteControlTokenInput_);
+        remoteForm->addRow("Control token", remoteControlTokenInput_);
     }
 
     connect(remoteControlCheck_, &QCheckBox::toggled, this, [this](bool checked) {
@@ -2523,7 +3154,10 @@ void MainWindow::setupUI() {
             remoteControlTokenInput_->setEnabled(checked);
         }
         setSensitiveRevealEnabled(remoteControlTokenInput_, remoteControlTokenRevealButton_, checked, "control token");
+        // Fork: show the token row only when remote control is on.
+        setFormRowVisible(advancedForm_, remoteControlTokenInput_, checked);
     });
+    setFormRowVisible(advancedForm_, remoteControlTokenInput_, false);
 
     encoderSelect_ = new QComboBox(this);
     encoderSelect_->setObjectName("encoderSelect");
@@ -2552,7 +3186,7 @@ void MainWindow::setupUI() {
         encoderSelect_->setToolTip(platform::capabilities().unavailableReason);
     }
     installComboWheelGuard(encoderSelect_);
-    advancedForm->addRow("Encoder", encoderSelect_);
+    addHelpRow(encoderForm, "Encoder", encoderSelect_, "What compresses the video. Auto uses the graphics card when it can and falls back to the processor.");
 
     codecSelect_ = new QComboBox(this);
     codecSelect_->setObjectName("codecSelect");
@@ -2572,13 +3206,13 @@ void MainWindow::setupUI() {
         codecSelect_->setEnabled(false);
     }
     installComboWheelGuard(codecSelect_);
-    advancedForm->addRow("Video Codec", codecSelect_);
+    addHelpRow(encoderForm, "Video codec", codecSelect_, "H.264 plays everywhere. The others are experimental and fall back automatically if they cannot start.");
 
     alphaWorkflowCheck_ = new QCheckBox("Enable alpha workflow (experimental)", this);
     alphaWorkflowCheck_->setObjectName("alphaWorkflowCheck");
     alphaWorkflowCheck_->setChecked(false);
     alphaWorkflowCheck_->setEnabled(false);
-    advancedForm->addRow("Alpha", alphaWorkflowCheck_);
+    alphaForm->addRow("Transparency", alphaWorkflowCheck_);
 
     alphaTransportSelect_ = new QComboBox(this);
     alphaTransportSelect_->setObjectName("alphaTransportSelect");
@@ -2593,11 +3227,11 @@ void MainWindow::setupUI() {
         QString("Choose where the transparent stream is played. OBS native receiver is for the VDO.Ninja OBS plugin "
                 "with Native Receiver enabled. ") + kBrowserAlphaTooltip);
     installComboWheelGuard(alphaTransportSelect_);
-    advancedForm->addRow("Alpha Playback", alphaTransportSelect_);
+    alphaForm->addRow("Played in", alphaTransportSelect_);
     spoutPremultipliedCheck_ = new QCheckBox("Sender uses premultiplied alpha", this);
     spoutPremultipliedCheck_->setObjectName("spoutPremultipliedCheck");
     spoutPremultipliedCheck_->setToolTip("Enable when the Spout sender outputs premultiplied colors. Leave off for straight alpha.");
-    advancedForm->addRow("Spout input", spoutPremultipliedCheck_);
+    alphaForm->addRow("Spout input", spoutPremultipliedCheck_);
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
     alphaBackgroundModeSelect_->setObjectName("alphaBackgroundModeSelect");
@@ -2613,7 +3247,7 @@ void MainWindow::setupUI() {
         "Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy.");
 #endif
     installComboWheelGuard(alphaBackgroundModeSelect_);
-    advancedForm->addRow("Alpha Background", alphaBackgroundModeSelect_);
+    alphaForm->addRow("Background fill", alphaBackgroundModeSelect_);
 
     alphaBackgroundColorButton_ = new QPushButton(this);
     alphaBackgroundColorButton_->setObjectName("alphaBackgroundColorButton");
@@ -2621,59 +3255,59 @@ void MainWindow::setupUI() {
     alphaBackgroundColorButton_->setMinimumHeight(34);
     updateAlphaBackgroundColorButton();
     connect(alphaBackgroundColorButton_, &QPushButton::clicked, this, &MainWindow::chooseAlphaBackgroundColor);
-    advancedForm->addRow("Background Color", alphaBackgroundColorButton_);
+    alphaForm->addRow("Background colour", alphaBackgroundColorButton_);
 
     ffmpegPathInput_ = new QLineEdit(this);
     ffmpegPathInput_->setObjectName("ffmpegPathInput");
     ffmpegPathInput_->setPlaceholderText("Optional ffmpeg path (auto-discovered if empty)");
     ffmpegPathInput_->setEnabled(false);
-    advancedForm->addRow("FFmpeg Path", ffmpegPathInput_);
+    ffmpegForm->addRow("FFmpeg path", ffmpegPathInput_);
 
     ffmpegStatusLabel_ = new QLabel(this);
     ffmpegStatusLabel_->setObjectName("ffmpegStatusLabel");
     ffmpegStatusLabel_->setTextFormat(Qt::PlainText);
     ffmpegStatusLabel_->setWordWrap(true);
     ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    advancedForm->addRow("FFmpeg Status", ffmpegStatusLabel_);
+    ffmpegForm->addRow("Status", ffmpegStatusLabel_);
 
     ffmpegOptionsInput_ = new QLineEdit(this);
     ffmpegOptionsInput_->setObjectName("ffmpegOptionsInput");
     ffmpegOptionsInput_->setPlaceholderText("Optional FFmpeg options (for example: -threads 6 or -preset p4)");
     ffmpegOptionsInput_->setToolTip(kFfmpegOptionsTooltip);
     ffmpegOptionsInput_->setEnabled(false);
-    advancedForm->addRow("FFmpeg Options", ffmpegOptionsInput_);
+    ffmpegForm->addRow("Extra options", ffmpegOptionsInput_);
 
-    freshFramesCheck_ = new QCheckBox("Prefer newest frame", this);
+    freshFramesCheck_ = new QCheckBox("Prefer newest frame (lower delay)", this);
     freshFramesCheck_->setObjectName("freshFramesCheck");
     freshFramesCheck_->setToolTip("Skip older queued frames to reduce capture delay. Motion may be less smooth.");
-    advancedForm->addRow(freshFramesCheck_);
+    lossForm->addRow(withHelp(freshFramesCheck_, freshFramesCheck_->toolTip()));
     // Keep each destination opt-in independent, including existing VDO.Ninja profiles.
     chunkcastFreshFramesCheck_ = new QCheckBox(freshFramesCheck_->text(), this);
     chunkcastFreshFramesCheck_->setObjectName("chunkcastFreshFrames");
     chunkcastFreshFramesCheck_->setToolTip(freshFramesCheck_->toolTip());
-    advancedForm->addRow(chunkcastFreshFramesCheck_);
+    lossForm->addRow(chunkcastFreshFramesCheck_);
     chunkcastFreshFramesCheck_->hide();
-    protectAudioCheck_ = new QCheckBox("Protect audio", this);
+    protectAudioCheck_ = new QCheckBox("Favour sound over video repairs", this);
     protectAudioCheck_->setObjectName("protectAudioCheck");
     protectAudioCheck_->setToolTip("Limit video repairs and combine repeated keyframe requests to leave more bandwidth for audio.");
-    advancedForm->addRow(protectAudioCheck_);
+    lossForm->addRow(withHelp(protectAudioCheck_, protectAudioCheck_->toolTip()));
     adaptiveBitrateCheck_ = new QCheckBox("Adaptive bitrate", this);
     adaptiveBitrateCheck_->setObjectName("adaptiveBitrateCheck");
     adaptiveBitrateCheck_->setToolTip("Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder.");
-    advancedForm->addRow(adaptiveBitrateCheck_);
-    viewerFallbackCheck_ = new QCheckBox("Per-viewer quality", this);
+    lossForm->addRow(withHelp(adaptiveBitrateCheck_, adaptiveBitrateCheck_->toolTip()));
+    viewerFallbackCheck_ = new QCheckBox("Lower quality for a struggling viewer only", this);
     viewerFallbackCheck_->setObjectName("viewerFallbackCheck");
     viewerFallbackCheck_->setToolTip("Switch a struggling H.264 viewer to 360p, even with a single viewer under severe loss. Uses extra CPU.");
-    advancedForm->addRow(viewerFallbackCheck_);
-    videoFecCheck_ = new QCheckBox("Video FEC", this);
+    lossForm->addRow(withHelp(viewerFallbackCheck_, viewerFallbackCheck_->toolTip()));
+    videoFecCheck_ = new QCheckBox("Send recovery packets (FEC)", this);
     videoFecCheck_->setObjectName("videoFecCheck");
     videoFecCheck_->setToolTip("Add recovery packets for H.264 viewers with light packet loss. Uses extra upload bandwidth.");
-    advancedForm->addRow(videoFecCheck_);
-    videoPacingCheck_ = new QCheckBox("Video pacing", this);
+    lossForm->addRow(withHelp(videoFecCheck_, videoFecCheck_->toolTip()));
+    videoPacingCheck_ = new QCheckBox("Smooth out packet bursts (pacing)", this);
     videoPacingCheck_->setObjectName("videoPacingCheck");
     videoPacingCheck_->setToolTip("Spread packets from large frames over a few milliseconds to reduce bursts "
                                   "on busy connections. May add a little video delay.");
-    advancedForm->addRow(videoPacingCheck_);
+    lossForm->addRow(withHelp(videoPacingCheck_, videoPacingCheck_->toolTip()));
 
     connect(encoderSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         syncCodecUiState();
@@ -2704,11 +3338,9 @@ void MainWindow::setupUI() {
     encoderStatusLabel_ = new QLabel("Active Encoder: (not streaming)", this);
     encoderStatusLabel_->setObjectName("encoderStatusLabel");
     encoderStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    layout->addWidget(encoderStatusLabel_);
 
     // GO LIVE button
-    auto *buttonLayout = new QHBoxLayout();
-    buttonLayout->addStretch();
+    auto *buttonLayout = barButtons;
 
     testStreamButton_ = new QPushButton("Test stream", this);
     testStreamButton_->setObjectName("testStreamButton");
@@ -2719,23 +3351,22 @@ void MainWindow::setupUI() {
     goLiveButton_ = new QPushButton("GO LIVE", this);
     goLiveButton_->setObjectName("goLiveButton");
     goLiveButton_->setAccessibleName("Go live");
-    goLiveButton_->setFixedSize(200, 50);
+    goLiveButton_->setFixedSize(180, 46);
     goLiveButton_->setEnabled(false);
     updateGoLiveButton();
     connect(goLiveButton_, &QPushButton::clicked, this, &MainWindow::onGoLiveClicked);
     buttonLayout->addWidget(goLiveButton_);
 
-    buttonLayout->addStretch();
-    layout->addLayout(buttonLayout);
-
     // Status label
     statusLabel_ = new QLabel("Select a window to capture", this);
     statusLabel_->setTextFormat(Qt::PlainText);
     statusLabel_->setObjectName("statusLabel");
-    statusLabel_->setAlignment(Qt::AlignCenter);
+    statusLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     statusLabel_->setWordWrap(true);
     statusLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    layout->addWidget(statusLabel_);
+    barStatus->addWidget(statusLabel_);
+    barStatus->addWidget(barSummary);
+    barStatus->addWidget(encoderStatusLabel_);
 #if defined(__linux__) || defined(_WIN32)
     audioCaptureWarningLabel_ = new QLabel(this);
     audioCaptureWarningLabel_->setObjectName("audioCaptureWarningLabel");
@@ -2761,7 +3392,7 @@ void MainWindow::setupUI() {
     auto *healthLayout = new QGridLayout();
     healthLayout->setHorizontalSpacing(12);
     healthLayout->setVerticalSpacing(4);
-    auto *healthTitle = new QLabel("Connection Health", this);
+    auto *healthTitle = new QLabel("While live", this);
     healthTitle->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
     healthLayout->addWidget(healthTitle, 0, 0, 1, 2);
 
@@ -2788,15 +3419,20 @@ void MainWindow::setupUI() {
     connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     connectionIssueLabel_->setWordWrap(true);
     healthLayout->addWidget(connectionIssueLabel_, 4, 0, 1, 2);
-    layout->addLayout(healthLayout);
+    statsPage->addLayout(healthLayout);
 
     // Audio source meters
-    auto *audioGrid = new QGridLayout();
-    audioGrid->setHorizontalSpacing(10);
-    audioGrid->setVerticalSpacing(5);
-    auto *audioTitle = new QLabel("Audio Sources", this);
-    audioTitle->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
-    audioGrid->addWidget(audioTitle, 0, 0, 1, 3);
+    // Fork: one row per sound source: device, level, volume, mute.
+    audioGrid->setHorizontalSpacing(12);
+    audioGrid->setVerticalSpacing(10);
+    {
+        int column = 0;
+        for (const char *heading : {"Source", "Device", "Level", "", "Volume", ""}) {
+            auto *headingLabel = new QLabel(heading, this);
+            headingLabel->setStyleSheet(helpStyle);
+            audioGrid->addWidget(headingLabel, 0, column++);
+        }
+    }
 
     auto makeAudioMeter = [this](const QString &objectName) {
         auto *meter = new QProgressBar(this);
@@ -2833,38 +3469,50 @@ void MainWindow::setupUI() {
         return label;
     };
 
-    auto *mixedAudioLabel = new QLabel("Mixed output", this);
+    auto *mixedAudioLabel = new QLabel("Mix (what viewers hear)", this);
     mixedAudioLabel->setObjectName("mixedAudioSourceLabel");
-    mixedAudioLabel->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    audioGrid->addWidget(mixedAudioLabel, 1, 0);
+    audioGrid->addWidget(mixedAudioLabel, 3, 0);
+    audioGrid->addWidget(audioLimiterCheck_, 3, 1);
 
     audioMeter_ = makeAudioMeter("audioMeter");
-    audioGrid->addWidget(audioMeter_, 1, 1);
+    audioGrid->addWidget(audioMeter_, 3, 2);
 
     audioLevelLabel_ = makeLevelLabel("audioLevelLabel");
-    audioGrid->addWidget(audioLevelLabel_, 1, 2);
+    audioGrid->addWidget(audioLevelLabel_, 3, 3);
+    connect(audioMeter_, &QProgressBar::valueChanged, barMeter, [this, barMeter](int value) {
+        barMeter->setValue(value);
+        barMeter->setStyleSheet(audioMeter_->styleSheet());
+    });
+    barMeter->setStyleSheet(audioMeter_->styleSheet());
 
     primaryAudioSourceLabel_ = new QLabel("Primary: -", this);
     primaryAudioSourceLabel_->setObjectName("primaryAudioSourceLabel");
-    primaryAudioSourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    audioGrid->addWidget(primaryAudioSourceLabel_, 2, 0);
+    // The device and volume are visible in the row itself, so the upstream
+    // summary text is kept for the code that updates it but not shown.
+    primaryAudioSourceLabel_->hide();
+    audioGrid->addWidget(new QLabel("Computer sound", this), 1, 0);
+    audioGrid->addWidget(audioSourceSelect_, 1, 1);
 
     primaryAudioMeter_ = makeAudioMeter("primaryAudioMeter");
-    audioGrid->addWidget(primaryAudioMeter_, 2, 1);
+    audioGrid->addWidget(primaryAudioMeter_, 1, 2);
 
     primaryAudioLevelLabel_ = makeLevelLabel("primaryAudioLevelLabel");
-    audioGrid->addWidget(primaryAudioLevelLabel_, 2, 2);
+    audioGrid->addWidget(primaryAudioLevelLabel_, 1, 3);
+    audioGrid->addWidget(primaryAudioGainSpin_, 1, 4);
 
     microphoneAudioSourceLabel_ = new QLabel("Mic/input: Off", this);
     microphoneAudioSourceLabel_->setObjectName("microphoneAudioSourceLabel");
-    microphoneAudioSourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    audioGrid->addWidget(microphoneAudioSourceLabel_, 3, 0);
+    microphoneAudioSourceLabel_->hide();
+    audioGrid->addWidget(microphoneLabel, 2, 0);
+    audioGrid->addWidget(microphoneDeviceSelect_, 2, 1);
 
     microphoneAudioMeter_ = makeAudioMeter("microphoneAudioMeter");
-    audioGrid->addWidget(microphoneAudioMeter_, 3, 1);
+    audioGrid->addWidget(microphoneAudioMeter_, 2, 2);
 
     microphoneAudioLevelLabel_ = makeLevelLabel("microphoneAudioLevelLabel");
-    audioGrid->addWidget(microphoneAudioLevelLabel_, 3, 2);
+    audioGrid->addWidget(microphoneAudioLevelLabel_, 2, 3);
+    audioGrid->addWidget(microphoneAudioGainSpin_, 2, 4);
+    audioGrid->addWidget(microphoneMuteButton_, 2, 5);
 
     channelMeterRow_ = new QWidget(this);
     auto *channels = new QHBoxLayout(channelMeterRow_);
@@ -2880,9 +3528,10 @@ void MainWindow::setupUI() {
         channels->addWidget(meter, 1);
     }
     channelMeterRow_->hide();
-    audioGrid->addWidget(channelMeterRow_, 4, 0, 1, 3);
-    audioGrid->setColumnStretch(1, 1);
-    layout->addLayout(audioGrid);
+    audioGrid->addWidget(channelMeterRow_, 4, 0, 1, 6);
+    audioGrid->setColumnStretch(1, 3);
+    audioGrid->setColumnStretch(2, 4);
+    audioGrid->setColumnMinimumWidth(4, 90);
 
     // Share link
     shareLabel_ = new QLabel("", this);
@@ -2892,12 +3541,11 @@ void MainWindow::setupUI() {
     shareLabel_->setWordWrap(true);
     shareLabel_->setOpenExternalLinks(true);
     shareLabel_->setCursor(Qt::PointingHandCursor);
-    layout->addWidget(shareLabel_);
+    sendColumn->addWidget(shareLabel_);
 
     auto *shareActionsLayout = new QHBoxLayout();
-    shareActionsLayout->addStretch();
 
-    copyShareLinkButton_ = new QPushButton("Copy Link", this);
+    copyShareLinkButton_ = new QPushButton("Copy view link", this);
     copyShareLinkButton_->setObjectName("shareCopyButton");
     copyShareLinkButton_->setAccessibleDescription(
         "Copies the viewer link after streaming starts.");
@@ -2908,9 +3556,9 @@ void MainWindow::setupUI() {
             copyShareLinkAction_->trigger();
         }
     });
-    shareActionsLayout->addWidget(copyShareLinkButton_);
+    barButtons->insertWidget(0, copyShareLinkButton_);
 
-    openShareLinkButton_ = new QPushButton("Open Link", this);
+    openShareLinkButton_ = new QPushButton("Open view link", this);
     openShareLinkButton_->setObjectName("shareOpenButton");
     openShareLinkButton_->setAccessibleDescription(
         "Opens the viewer link after streaming starts.");
@@ -2932,12 +3580,12 @@ void MainWindow::setupUI() {
         if (core_) core_->muteBroadcast(muted);
     });
     shareActionsLayout->addStretch();
-    layout->addLayout(shareActionsLayout);
+    sendColumn->addLayout(shareActionsLayout);
 
     // Stats panel (hidden initially)
     statsPanel_ = new StatsPanel(this);
     statsPanel_->setVisible(false);
-    layout->addWidget(statsPanel_);
+    statsPage->addWidget(statsPanel_);
     resetOperatorHealthUi();
 
     auto *footerLayout = new QHBoxLayout();
@@ -2962,7 +3610,8 @@ void MainWindow::setupUI() {
     versionLabel->setObjectName("versionLabel");
     versionLabel->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     footerLayout->addWidget(versionLabel);
-    layout->addLayout(footerLayout);
+    statsPage->addStretch();
+    statsPage->addLayout(footerLayout);
 
     if (runtimeOptions_.systemIntegrationsEnabled) {
         QString cachePath;
@@ -3001,27 +3650,155 @@ void MainWindow::setupUI() {
         refreshUpdateStatus();
     }
 
-    layout->addStretch();
+    videoPage->addStretch();
+    audioPage->addStretch();
+    networkPage->addStretch();
 
-    auto *scrollArea = new QScrollArea(this);
-    scrollArea->setObjectName("mainScrollArea");
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-    scrollArea->setWidget(content);
-#if defined(__linux__) || defined(_WIN32)
-    // Keep audio failures visible even while the operator scrolls settings or
-    // connection status changes independently of capture health.
+    // Fork: the Send to card is built from several forms; give their labels one
+    // width so every field starts at the same left edge.
+    for (QFormLayout *form : {sendTopForm, basicForm, sendForm, outputForm_}) {
+        if (!form) continue;
+        form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        for (int row = 0; row < form->rowCount(); ++row) {
+            auto *item = form->itemAt(row, QFormLayout::LabelRole);
+            if (item && item->widget()) item->widget()->setFixedWidth(118);
+        }
+    }
+
+    // Audio card on the Stream page: what is being sent, and a way to the Audio tab.
+    auto *audioSummary = new QLabel(this);
+    audioSummary->setObjectName("audioCardSummary");
+    audioSummary->setTextFormat(Qt::PlainText);
+    audioSummary->setWordWrap(true);
+    auto *audioTabButton = new QPushButton("Audio settings", this);
+    audioTabButton->setObjectName("openAudioTabButton");
+    audioCard->addWidget(audioSummary, 1);
+    audioCard->addWidget(audioTabButton);
+    connect(audioTabButton, &QPushButton::clicked, this, [tabs] { tabs->setCurrentIndex(2); });
+    auto refreshAudioSummary = [this, audioSummary] {
+        audioSummary->setText(QString("Computer sound: %1\nMicrophone / input: %2")
+            .arg(audioSourceSelect_->currentText(), microphoneDeviceSelect_->currentText()));
+    };
+    connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshAudioSummary);
+    connect(microphoneDeviceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshAudioSummary);
+    refreshAudioSummary();
+
+    // Bottom bar summary: the settings that will be sent, or measured values while live.
+    auto refreshBarSummary = [this, barSummary] {
+        if (isLive_ && core_ && !testingLocally_ && !stopInProgress_) {
+            const auto metrics = core_->getStreamMetrics();
+            const QString viewers = core_->isExternalOutput() ? QString()
+                : QString("%1 %2  |  ").arg(metrics.activeVideoPeers).arg(metrics.activeVideoPeers == 1 ? "viewer" : "viewers");
+            const bool frozen = metrics.secondsSincePictureChange >= 5.0 && !audioOnlyCheck_->isChecked();
+            barSummary->setText(QString("%1%2 fps  |  %3 kbps%4")
+                .arg(viewers).arg(metrics.frameRate, 0, 'f', 1).arg(metrics.videoBitrateKbps, 0, 'f', 0)
+                .arg(frozen ? QString("  |  Picture unchanged %1 s").arg(metrics.secondsSincePictureChange, 0, 'f', 0) : QString()));
+            barSummary->setStyleSheet(QString("color: %1;%2").arg(frozen ? COLOR_YELLOW : COLOR_TEXT, frozen ? " font-weight: bold;" : ""));
+            barSummary->setToolTip(frozen ? QString("The picture being sent has not changed. Normal for a still image; otherwise check the source.") : QString());
+            return;
+        }
+        barSummary->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT));
+        barSummary->setToolTip({});
+        const bool camera = sourceModeSelect_->currentData().toString() == "camera";
+        const QString size = camera ? cameraResolutionSelect_->currentText() : resolutionSelect_->currentText();
+        const QString fps = camera ? cameraFpsSelect_->currentText() : fpsSelect_->currentText() + " fps";
+        barSummary->setText(QString("Will send %1  |  %2  |  %3 kbps").arg(size, fps).arg(selectedBitrateKbps()));
+    };
+    auto *barTimer = new QTimer(this);
+    connect(barTimer, &QTimer::timeout, this, refreshBarSummary);
+    barTimer->start(1000);
+    refreshBarSummary();
+
+    // Fork: pasting a VDO.Ninja link fills stream ID, room, password and label
+    // straight away, and the link itself (which may carry the password) is not
+    // left visible in the field.
+    auto applyPastedLink = [this] {
+        const QString raw = streamIdInput_->text();
+        const ParsedStreamTarget parsed = parseStreamTargetInput(raw);
+        if (!parsed.isUrl || !parsed.valid) return;
+        QUrl url(raw.trimmed());
+        QUrlQuery query(url.query(QUrl::FullyEncoded).replace('+', QStringLiteral("%20")));
+        QString label = query.queryItemValue("label", QUrl::FullyDecoded).trimmed();
+        if (label.isEmpty()) label = query.queryItemValue("l", QUrl::FullyDecoded).trimmed();
+        streamIdInput_->setText(parsed.streamId);
+        if (!parsed.room.isEmpty()) roomInput_->setText(parsed.room);
+        if (!parsed.password.isEmpty()) passwordInput_->setText(parsed.password);
+        if (!label.isEmpty()) labelInput_->setText(label);
+        QStringList filled{"stream ID"};
+        if (!parsed.room.isEmpty()) filled << "room";
+        if (!parsed.password.isEmpty()) filled << "password";
+        if (!label.isEmpty()) filled << "label";
+        updateStatus("Link read: filled in " + filled.join(", "), "idle");
+        updateGoLiveButton();
+        savePersistedSettings();
+    };
+    connect(streamIdInput_, &QLineEdit::editingFinished, this, applyPastedLink);
+    connect(streamIdInput_, &QLineEdit::textEdited, this, [this, applyPastedLink, previous = QString()](const QString &text) mutable {
+        // A jump of several characters is a paste; single keystrokes wait for Enter or leaving the field.
+        const bool pasted = text.size() - previous.size() > 3;
+        previous = text;
+        if (pasted) {
+            applyPastedLink();
+            previous = streamIdInput_->text();
+        }
+    });
+
+    // Fork: presets fill in ordinary settings, which stay visible and changeable on the tabs.
+    auto *presetRow = new QHBoxLayout();
+    presetRow->setSpacing(8);
+    auto *presetLabel = new QLabel("Preset", this);
+    presetLabel->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
+    presetRow->addWidget(presetLabel);
+    auto addPreset = [this, presetRow](const QString &name, const QString &objectName, int channels, int audioKbps) {
+        auto *button = new QPushButton(name, this);
+        button->setObjectName(objectName);
+        button->setToolTip(QString("Sets 1920x1080 at 60 fps, H.265 at 12000 kbps on FFmpeg NVENC, Opus %1 at %2 kbps, "
+                                   "VDO.Ninja output and automatic connection mode. Every value can still be changed on the tabs.")
+                               .arg(channels == 6 ? "six channels" : "stereo").arg(audioKbps));
+        presetRow->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, name, channels, audioKbps] {
+            if (isLive_ || startInProgress_ || stopInProgress_) {
+                updateStatus("Stop the stream before applying a preset", "connecting");
+                return;
+            }
+            restoreComboByData(outputSelect_, "vdo");
+            restoreComboByData(resolutionSelect_, "1920x1080");
+            restoreComboByData(fpsSelect_, 60);
+            restoreComboByData(bitrateSelect_, 12000);
+            restoreComboByData(encoderSelect_, "ffmpeg_nvenc");
+            restoreComboByData(codecSelect_, "h265");
+            restoreComboByData(iceModeSelect_, "all");
+            restoreComboByData(audioCodecSelect_, "opus");
+            restoreComboByData(audioChannelsSelect_, channels);
+            audioBitrateSpin_->setValue(audioKbps);
+            if (videoFecCheck_) videoFecCheck_->setChecked(false);
+            // Six channels cannot use RED; stereo goes back to the app's default, which is on.
+            if (audioRedCheck_) audioRedCheck_->setChecked(channels != 6);
+            savePersistedSettings();
+            updateStatus("Preset applied: " + name, "idle");
+            updateGoLiveButton();
+        });
+    };
+    addPreset("Bridge 1080p60 stereo", "presetBridgeStereo", 2, 256);
+    addPreset("Bridge 1080p60 six channels", "presetBridgeSixChannel", 6, 510);
+    auto *presetHint = new QLabel("Fills in the video, audio and connection settings. Change anything afterwards on the tabs.", this);
+    presetHint->setStyleSheet(helpStyle);
+    presetRow->addWidget(presetHint, 1);
+    layout->insertLayout(0, presetRow);
+
     auto *central = new QWidget(this);
     auto *centralLayout = new QVBoxLayout(central);
     centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->setSpacing(0);
+#if defined(__linux__) || defined(_WIN32)
+    // Keep audio failures visible whatever tab is open.
     centralLayout->addWidget(audioCaptureWarningLabel_);
-    centralLayout->addWidget(scrollArea, 1);
-    setCentralWidget(central);
-#else
-    setCentralWidget(scrollArea);
 #endif
-    resize(980, 720);
-    setMinimumSize(760, 520);
+    centralLayout->addWidget(tabs, 1);
+    centralLayout->addWidget(bottomBar);
+    setCentralWidget(central);
+    resize(1120, 820);
+    setMinimumSize(900, 600);
 
 }
 
@@ -3308,6 +4085,56 @@ void MainWindow::applyDarkTheme() {
         QMenuBar::item:selected {
             background-color: #162634;
         }
+        QTabWidget::pane {
+            border: none;
+            border-top: 1px solid #1e2c3a;
+        }
+        QTabBar::tab {
+            background: transparent;
+            color: #89a2ba;
+            padding: 10px 20px;
+            font-weight: 600;
+            border-bottom: 2px solid transparent;
+        }
+        QTabBar::tab:hover {
+            color: %2;
+        }
+        QTabBar::tab:selected {
+            color: %2;
+            border-bottom: 2px solid %4;
+        }
+        QGroupBox {
+            border: 1px solid #1e2c3a;
+            border-radius: 8px;
+            margin-top: 12px;
+            padding: 14px 10px 10px 10px;
+            font-weight: 600;
+        }
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            subcontrol-position: top left;
+            left: 12px;
+            padding: 0 6px;
+            color: #89a2ba;
+        }
+        QToolButton#collapsibleToggle {
+            background: transparent;
+            border: none;
+            color: #89a2ba;
+            font-weight: 600;
+            padding: 6px 2px;
+            text-align: left;
+        }
+        QToolButton#collapsibleToggle:hover {
+            color: %2;
+        }
+        QFrame#bottomBar {
+            background-color: #0d151f;
+            border-top: 1px solid #1e2c3a;
+        }
+        QFrame#bottomBar QLabel {
+            background-color: transparent;
+        }
         QToolTip {
             background-color: #142332;
             color: %2;
@@ -3325,8 +4152,99 @@ void MainWindow::applyDarkTheme() {
     qApp->setStyleSheet(styleSheet);
 }
 
+// Fork: offer the frame rates the camera has at the chosen size, highest
+// first. A rate the user picked by hand is kept when the camera offers it.
+void MainWindow::populateCameraFps() {
+    if (!cameraFpsSelect_ || !cameraResolutionSelect_ || cameraModes_.empty()) return;
+    const QString size = cameraResolutionSelect_->currentData().toString();
+    const int previous = cameraFpsSelect_->currentData().toInt();
+    std::vector<int> rates;
+    for (const auto &mode : cameraModes_) {
+        if (QString("%1x%2").arg(mode.width).arg(mode.height) != size) continue;
+        const int rate = static_cast<int>(std::lround(mode.fps));
+        if (rate > 0 && std::find(rates.begin(), rates.end(), rate) == rates.end()) rates.push_back(rate);
+    }
+    if (rates.empty()) return;
+    std::sort(rates.begin(), rates.end(), std::greater<int>());
+    {
+        const QSignalBlocker block(cameraFpsSelect_);
+        cameraFpsSelect_->clear();
+        for (const int rate : rates) cameraFpsSelect_->addItem(QString("%1 fps").arg(rate), rate);
+        const int kept = cameraFpsPicked_ ? cameraFpsSelect_->findData(previous) : -1;
+        cameraFpsSelect_->setCurrentIndex(kept >= 0 ? kept : 0);
+    }
+}
+
+// Fork: read what the selected camera offers and list only that, instead of a
+// fixed list the camera may not support.
+void MainWindow::refreshCameraModes(const QString &cameraId) {
+    if (!core_ || !cameraResolutionSelect_ || !cameraFpsSelect_) return;
+    if (isLive_ || startInProgress_ || stopInProgress_) return;
+    const QString previousSize = cameraResolutionSelect_->currentData().toString();
+    // On the largest size: stay on the largest, whatever that now is.
+    const bool wasLargest = cameraResolutionSelect_->currentIndex() <= 0;
+    const int previousRate = cameraFpsSelect_->currentData().toInt();
+    cameraModes_.clear();
+    if (!cameraId.isEmpty()) cameraModes_ = core_->listCameraModes(cameraId.toStdString());
+    {
+        const QSignalBlocker blockSize(cameraResolutionSelect_);
+        cameraResolutionSelect_->clear();
+        if (cameraModes_.empty()) {
+            // Could not be read: fall back to the general list.
+            for (const char *size : {"1920x1080", "1280x720", "960x540", "640x480"})
+                cameraResolutionSelect_->addItem(size, QString(size));
+            const int keptSize = cameraResolutionSelect_->findData(previousSize);
+            cameraResolutionSelect_->setCurrentIndex(keptSize >= 0 ? keptSize : 0);
+            const QSignalBlocker blockRate(cameraFpsSelect_);
+            cameraFpsSelect_->clear();
+            for (const int rate : {60, 30, 24}) cameraFpsSelect_->addItem(QString("%1 fps").arg(rate), rate);
+            const int keptRate = cameraFpsSelect_->findData(previousRate);
+            cameraFpsSelect_->setCurrentIndex(keptRate >= 0 ? keptRate : 1);
+        } else {
+            std::vector<std::pair<int, int>> sizes;
+            for (const auto &mode : cameraModes_) {
+                const std::pair<int, int> size{mode.width, mode.height};
+                if (std::find(sizes.begin(), sizes.end(), size) == sizes.end()) sizes.push_back(size);
+            }
+            std::sort(sizes.begin(), sizes.end(), [](const auto &left, const auto &right) {
+                const long long a = 1LL * left.first * left.second, b = 1LL * right.first * right.second;
+                return a != b ? a > b : left.first > right.first;
+            });
+            for (const auto &size : sizes) {
+                const QString text = QString("%1x%2").arg(size.first).arg(size.second);
+                cameraResolutionSelect_->addItem(text, text);
+            }
+            const int keptSize = wasLargest ? 0 : cameraResolutionSelect_->findData(previousSize);
+            cameraResolutionSelect_->setCurrentIndex(keptSize >= 0 ? keptSize : 0);
+        }
+    }
+    populateCameraFps();
+    if (cameraModeWarning_) {
+        int largestWidth = 0, largestHeight = 0;
+        for (const auto &mode : cameraModes_)
+            if (1LL * mode.width * mode.height > 1LL * largestWidth * largestHeight) {
+                largestWidth = mode.width;
+                largestHeight = mode.height;
+            }
+        const bool tiny = !cameraModes_.empty() && largestWidth * largestHeight < 640 * 360;
+        cameraModeWarning_->setText(tiny
+            ? QString("This camera currently offers only %1x%2. A virtual camera (vMix, OBS) can report a small size "
+                      "until its program is running. Start it, then click this window again to re-read the camera.")
+                  .arg(largestWidth).arg(largestHeight)
+            : QString());
+        cameraModeWarning_->setVisible(tiny && sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera");
+    }
+    const QString note = cameraModes_.empty()
+        ? QString("This camera's own sizes could not be read; the closest supported one is used.")
+        : QString("Sizes and frame rates this camera offers.");
+    cameraResolutionSelect_->setToolTip(note);
+    cameraFpsSelect_->setToolTip(note);
+    savePersistedSettings();
+}
+
 void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
+    if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera") refreshCameraModes(windowId);
     if (!windowId.isEmpty() && sourceModeSelect_->currentData().toString() == "spout") {
         restoreSpoutSelection_ = false;
         if (windowId != preferredSpoutSender_) {
@@ -3382,6 +4300,8 @@ void MainWindow::onRefreshWindows() {
         windowListWidget_->requestThumbnailRefresh();
     }
     refreshWindowList();
+    if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera" && !selectedWindowId_.isEmpty())
+        refreshCameraModes(selectedWindowId_);
     refreshMicrophoneDevices();
 #ifdef __linux__
     refreshAudioApplications();
@@ -3398,8 +4318,15 @@ void MainWindow::showSpoutSenders(std::vector<versus::video::WindowInfo> senders
     windowListWidget_->setWindowList(spoutSenders_);
     // A missing sender can appear on a later refresh. Never substitute a
     // numbered neighbour, override a manual selection or start publishing.
-    if (restoreSpoutSelection_ && selectedWindowId_.isEmpty() &&
-        !isLive_ && !startInProgress_ && !stopInProgress_) {
+    // Fork: also pick the last-used sender again when it comes back after
+    // disappearing (for example OBS's Spout output switched off and on), so
+    // Go Live is not left disabled. Only when nothing is selected and idle.
+    const bool senderListed = std::any_of(spoutSenders_.begin(), spoutSenders_.end(),
+        [this](const versus::video::WindowInfo &sender) {
+            return QString::fromStdString(sender.id) == preferredSpoutSender_;
+        });
+    if ((restoreSpoutSelection_ || senderListed) && !preferredSpoutSender_.isEmpty() &&
+        selectedWindowId_.isEmpty() && !isLive_ && !startInProgress_ && !stopInProgress_) {
         windowListWidget_->selectWindowId(preferredSpoutSender_);
     }
 }
@@ -4216,7 +5143,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     QPointer<QWidget> target(blockerControl);
                     QTimer::singleShot(0, this, [this, target]() {
                         if (!target) return;
-                        if (auto *scroll = findChild<QScrollArea *>("mainScrollArea")) scroll->ensureWidgetVisible(target);
+                        revealControl(this, target);
                         target->setFocus(Qt::OtherFocusReason);
                     });
                 }
@@ -4813,7 +5740,7 @@ void MainWindow::updateGoLiveButton() {
         }
     } else {
         const bool sourceSelected = !selectedWindowId_.isEmpty() && platform::capabilities().canPublish();
-        goLiveButton_->setText(sourceSelected ? "GO LIVE" : "SELECT A SOURCE");
+        goLiveButton_->setText("GO LIVE");
         goLiveButton_->setAccessibleName(sourceSelected ? "Go live" : "Go live unavailable");
         goLiveButton_->setAccessibleDescription(
             sourceSelected
@@ -4868,6 +5795,7 @@ void MainWindow::refreshAudioCaptureWarning() {
 
 void MainWindow::showInputError(QWidget *field, const QString &message) {
     advancedToggle_->setChecked(true);
+    revealControl(this, field);
     field->setFocus();
     updateStatus(message, "error");
     invalidField_ = field;
@@ -4962,9 +5890,21 @@ void MainWindow::onStatsTimer() {
             }
         }
         stats.frameRateIsTarget = metrics.frameRate <= 0.0;
-        if (sourceModeSelect_->currentData().toString() == "window")
+        // Fork: show the captured rate for Spout as well as window capture.
+        if (const QString captureMode = sourceModeSelect_->currentData().toString();
+            captureMode == "window" || captureMode == "spout")
             stats.captureRate = metrics.captureRate;
         stats.frameRate = stats.frameRateIsTarget ? fpsSelect_->currentData().toInt() : metrics.frameRate;
+        {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (lastPicturesChangedAtMs_ > 0 && nowMs > lastPicturesChangedAtMs_ &&
+                metrics.videoPicturesChanged >= lastPicturesChanged_ && metrics.secondsSincePictureChange >= 0)
+                stats.newPictureRate = (metrics.videoPicturesChanged - lastPicturesChanged_) * 1000.0 /
+                                       double(nowMs - lastPicturesChangedAtMs_);
+            lastPicturesChanged_ = metrics.videoPicturesChanged;
+            lastPicturesChangedAtMs_ = nowMs;
+            stats.pictureUnchangedSeconds = metrics.secondsSincePictureChange;
+        }
 #ifdef __APPLE__
         if (core_->getSourceHealth().suspended) {
             updateStatus("Window capture paused. Restore the source window to resume video.", "connecting");
@@ -5035,20 +5975,28 @@ void MainWindow::onStatsTimer() {
                 channelMeters_[i]->setValue(int(60 + 20 * std::log10(peak)));
             }
         }
-        updateAudioMeter(
-            primaryAudioMeter_,
-            primaryAudioLevelLabel_,
-            core_->getPrimaryAudioLevelRms(),
-            core_->getPrimaryAudioPeak());
-        const bool showAdditionalMicLevel =
-            includeMicrophoneCheck_ &&
-            includeMicrophoneCheck_->isChecked() &&
-            (!audioSourceSelect_ || audioSourceSelect_->currentData().toString() != QStringLiteral("default-microphone"));
-        updateAudioMeter(
-            microphoneAudioMeter_,
-            microphoneAudioLevelLabel_,
-            showAdditionalMicLevel ? core_->getAdditionalAudioLevelRms() : 0.0f,
-            showAdditionalMicLevel ? core_->getAdditionalAudioPeak() : 0.0f);
+        // Fork: the engine has a "primary" and an "additional" source. With
+        // computer sound off, the input is carried as the primary one, so its
+        // level belongs on the microphone / input row, not the computer row.
+        const QString liveAudioMode = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
+        const bool computerRowHasSource = liveAudioMode == "selected-window" ||
+                                          liveAudioMode == "default-output" ||
+                                          liveAudioMode == "communications-output";
+        const bool inputRowHasSource = microphoneDeviceSelect_ &&
+                                       microphoneDeviceSelect_->currentData().toString() != "none";
+        const bool showAdditionalMicLevel = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
+        if (computerRowHasSource) {
+            updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_,
+                             core_->getPrimaryAudioLevelRms(), core_->getPrimaryAudioPeak());
+            updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_,
+                             showAdditionalMicLevel ? core_->getAdditionalAudioLevelRms() : 0.0f,
+                             showAdditionalMicLevel ? core_->getAdditionalAudioPeak() : 0.0f);
+        } else {
+            updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, 0.0f, 0.0f);
+            updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_,
+                             inputRowHasSource ? core_->getPrimaryAudioLevelRms() : 0.0f,
+                             inputRowHasSource ? core_->getPrimaryAudioPeak() : 0.0f);
+        }
         if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "spout") {
             refreshSelectedWindowPreview();
         } else {
@@ -5062,13 +6010,12 @@ void MainWindow::onStatsTimer() {
 void MainWindow::onBitratePresetChanged(int) {
     const bool custom = bitrateSelect_->currentData().toInt() <= 0;
     customBitrateSpin_->setEnabled(custom);
+    setFormRowVisible(advancedForm_, customBitrateSpin_, custom);
 }
 
 void MainWindow::onAdvancedToggleChanged(bool checked) {
-    if (!advancedPanel_) {
-        return;
-    }
-    advancedPanel_->setVisible(checked);
+    // Fork: there is no advanced panel to show; settings live on the tabs.
+    Q_UNUSED(checked);
 }
 
 output::Config MainWindow::outputConfigFromUi() const {
@@ -5152,6 +6099,7 @@ void MainWindow::updateOutputControls() {
     for (QWidget *field : std::initializer_list<QWidget *>{encoderSelect_,
             bitrateSelect_, customBitrateSpin_, ffmpegPathInput_, ffmpegOptionsInput_, ffmpegStatusLabel_})
         setFormRowVisible(advancedForm_, field, video);
+    setFormRowVisible(advancedForm_, customBitrateSpin_, video && bitrateSelect_->currentData().toInt() <= 0);
     for (QWidget *field : std::initializer_list<QWidget *>{alphaBackgroundModeSelect_, alphaBackgroundColorButton_, audioEncodingToggle_})
         setFormRowVisible(advancedForm_, field, !chunkcast);
     setFormRowVisible(advancedForm_, spoutPremultipliedCheck_,
@@ -5170,6 +6118,7 @@ void MainWindow::updateOutputControls() {
             freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
+    setFormRowVisible(advancedForm_, remoteControlTokenInput_, vdo && remoteControlCheck_->isChecked());
 #ifdef __APPLE__
     setFormRowVisible(advancedForm_, alphaWorkflowCheck_, vdo &&
         (!sourceModeSelect_ || sourceModeSelect_->currentData().toString() == "window" ||
@@ -5382,8 +6331,103 @@ void MainWindow::editInputRouting() {
     savePersistedSettings();
 }
 
+// Fork: drive the level meters while not live, so a source can be checked
+// before going live. Stops when the window is hidden or minimised.
+void MainWindow::updateIdleMeters() {
+#ifdef _WIN32
+    if (!idleAppMonitor_ || !primaryAudioMeter_ || !audioSourceSelect_ || !microphoneDeviceSelect_) return;
+    const bool idle = !isLive_ && !startInProgress_ && !stopInProgress_ && isVisible() && !isMinimized();
+    const bool inputSelected = microphoneDeviceSelect_->currentData().toString() != "none";
+    if (inputRoutingPanel_) inputRoutingPanel_->setAutoMonitor(idle && inputSelected);
+    if (!idle) {
+        idleAppMonitor_->stop();
+        // While live, refresh the three meters here as well, so they move as
+        // quickly as they do when idle (the statistics timer runs once a second).
+        if (isLive_ && core_ && !stopInProgress_ && !startInProgress_ && isVisible()) {
+            const QString liveMode = audioSourceSelect_->currentData().toString();
+            const bool computerRow = liveMode == "selected-window" || liveMode == "default-output" ||
+                                     liveMode == "communications-output";
+            const bool additional = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
+            updateAudioMeter(audioMeter_, audioLevelLabel_, core_->getAudioLevelRms(), core_->getAudioPeak());
+            // The six per-channel meters too, so a short sound on one channel is not missed.
+            if (channelMeterRow_ && channelMeterRow_->isVisible()) {
+                for (size_t i = 0; i < channelMeters_.size(); ++i) {
+                    const float peak = std::clamp(core_->getOutputChannelPeak(i), .001f, 1.f);
+                    channelMeters_[i]->setValue(int(60 + 20 * std::log10(peak)));
+                }
+            }
+            if (computerRow) {
+                updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_,
+                                 core_->getPrimaryAudioLevelRms(), core_->getPrimaryAudioPeak());
+                updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_,
+                                 additional ? core_->getAdditionalAudioLevelRms() : 0.0f,
+                                 additional ? core_->getAdditionalAudioPeak() : 0.0f);
+            } else {
+                updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, 0.0f, 0.0f);
+                updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_,
+                                 inputSelected ? core_->getPrimaryAudioLevelRms() : 0.0f,
+                                 inputSelected ? core_->getPrimaryAudioPeak() : 0.0f);
+            }
+        }
+        return;
+    }
+    const QString mode = audioSourceSelect_->currentData().toString();
+    const bool windowSource = sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "window";
+    QString key;
+    if (mode == "selected-window" && windowSource && !selectedWindowId_.isEmpty()) key = "window:" + selectedWindowId_;
+    else if (mode == "default-output") key = "output";
+    else if (mode == "communications-output") key = "communications";
+    const QString windowId = selectedWindowId_;
+    idleAppMonitor_->ensure(key, [mode, windowId](audio::WindowAudioCaptureCore &capture,
+                                                  audio::WindowAudioCaptureCore::StreamCallback callback) {
+        if (mode == "default-output")
+            return capture.StartDefaultEndpointStreamCapture(audio::DefaultAudioEndpoint::MultimediaOutput, callback);
+        if (mode == "communications-output")
+            return capture.StartDefaultEndpointStreamCapture(audio::DefaultAudioEndpoint::CommunicationsOutput, callback);
+        DWORD processId = 0;
+        GetWindowThreadProcessId(reinterpret_cast<HWND>(static_cast<uintptr_t>(windowId.toULongLong())), &processId);
+        if (!processId) return audio::CaptureResult{};
+        return capture.StartStreamCapture(processId, callback);
+    });
+    float appRms = 0, appPeak = 0;
+    idleAppMonitor_->take(appRms, appPeak);
+    const float appGain = static_cast<float>(primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100) / 100.0f;
+    const bool muted = microphoneMuteButton_ && microphoneMuteButton_->isChecked();
+    const float inputGain = muted ? 0.0f
+        : static_cast<float>(microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100) / 100.0f;
+    appRms = std::min(1.0f, appRms * appGain);
+    appPeak = std::min(1.0f, appPeak * appGain);
+    const float inputRms = inputSelected ? std::min(1.0f, idleMicRms_ * inputGain) : 0.0f;
+    const float inputPeak = inputSelected ? std::min(1.0f, idleMicPeak_ * inputGain) : 0.0f;
+    updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, appRms, appPeak);
+    updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, inputRms, inputPeak);
+    // An estimate of the mix before the limiter; the live meter shows the real one.
+    updateAudioMeter(audioMeter_, audioLevelLabel_,
+                     std::min(1.0f, std::sqrt(appRms * appRms + inputRms * inputRms)),
+                     std::min(1.0f, appPeak + inputPeak));
+#endif
+}
+
+void MainWindow::refreshInputRoutingPanel() {
+#ifdef _WIN32
+    if (!inputRoutingPanel_ || !microphoneDeviceSelect_ || !audioChannelsSelect_) return;
+    const QString id = microphoneDeviceSelect_->currentData().toString();
+    const bool hasDevice = id != "none" && microphoneDeviceSelect_->currentIndex() >= 0;
+    inputRoutingPanel_->setVisible(hasDevice);
+    if (!hasDevice) {
+        inputRoutingPanel_->stopMonitoring();
+        return;
+    }
+    // WASAPI entries are listed as "... - 48 kHz, 2 ch, 32-bit"; use that until the device is opened.
+    const auto match = QRegularExpression("(\\d+) ch\\b").match(microphoneDeviceSelect_->currentText());
+    inputRoutingPanel_->setDevice(id, microphoneDeviceSelect_->currentText(), inputRoutes_.value(id).toString(),
+        audioChannelsSelect_->currentData().toInt(), match.hasMatch() ? match.captured(1).toInt() : 0);
+#endif
+}
+
 void MainWindow::updateAudioEncodingControls() {
     if (!audioCodecSelect_ || !audioRedCheck_) return;
+    refreshInputRoutingPanel();
     const auto protocol = outputSelect_ ? outputSelect_->currentData().toString() : QString("vdo");
     const bool vdo = protocol == "vdo", aac = protocol == "srt" || protocol == "udp" || protocol == "rist" || protocol == "rtmp" || protocol.startsWith("rtsp");
     const bool multichannel = audioChannelsSelect_->currentData().toInt() == 6;
@@ -5867,20 +6911,20 @@ void MainWindow::resetOperatorHealthUi() {
     if (connectionHealthLabel_) {
         connectionHealthLabel_->setText(outputSelect_ && outputSelect_->currentData().toString() != "vdo"
             ? QString::fromStdString(output::destinationLabel(outputConfigFromUi())) + " | Not publishing"
-            : QStringLiteral("ICE: - | Selected path: - | Peers: 0"));
+            : QStringLiteral("Not live."));
         connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (connectionMediaLabel_) {
-        connectionMediaLabel_->setText("Codec: - | FPS: - | Resolution: - | Bitrate: -");
+        connectionMediaLabel_->setText(QString());
         connectionMediaLabel_->setToolTip({});
         connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (systemResourceLabel_) {
-        systemResourceLabel_->setText("System: CPU - | RAM -");
+        systemResourceLabel_->setText(QString());
         systemResourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (connectionIssueLabel_) {
-        connectionIssueLabel_->setText("Drops/encode/video/audio send: 0/0/0/0 | Last disconnect: none");
+        connectionIssueLabel_->setText(QString());
         connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
 
@@ -5892,9 +6936,11 @@ void MainWindow::resetOperatorHealthUi() {
     }
 
     if (channelMeterRow_) channelMeterRow_->hide();
+#ifndef _WIN32
     updateAudioMeter(audioMeter_, audioLevelLabel_, 0.0f, 0.0f);
     updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, 0.0f, 0.0f);
     updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, 0.0f, 0.0f);
+#endif
 }
 
 void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &health) {
@@ -5903,14 +6949,16 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         health.candidatePath.empty() ? std::string("-") : health.candidatePath);
 
     if (connectionHealthLabel_) {
-        connectionHealthLabel_->setText(QString("ICE: %1 | Selected path: %2 | Peers: %3 (%4 HQ / %5 LQ, V%6/A%7)")
-            .arg(iceMode)
-            .arg(candidatePath)
+        connectionHealthLabel_->setText(QString("Viewers connected:  %1   (%2 full quality, %3 low quality)\n"
+                                                "Receiving video / audio:  %4 / %5\n"
+                                                "Route to viewers:  %6   (connection mode: %7)")
             .arg(health.peerCount)
             .arg(health.hqPeerCount)
             .arg(health.lqPeerCount)
             .arg(health.activeVideoPeers)
-            .arg(health.activeAudioPeers));
+            .arg(health.activeAudioPeers)
+            .arg(candidatePath)
+            .arg(iceMode));
         const bool relayPath = candidatePath.contains("Relay", Qt::CaseInsensitive);
         connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(relayPath ? COLOR_YELLOW : COLOR_TEXT_DIM));
     }
@@ -5928,17 +6976,19 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         const QString resolution = (health.width > 0 && health.height > 0)
             ? QString("%1x%2").arg(health.width).arg(health.height)
             : QStringLiteral("-");
-        connectionMediaLabel_->setText(QString("Codec: %1 | FPS: %2 | Sent: %3 | Bitrate: %4 kbps video / %5 kbps audio")
+        connectionMediaLabel_->setText(QString("Sending:  %1,  %3,  %2 fps\n"
+                                               "Bitrate:  %4 kbps video,  %5 kbps audio")
             .arg(codec)
             .arg(health.frameRate, 0, 'f', 1)
             .arg(resolution)
             .arg(health.videoBitrateKbps, 0, 'f', 0)
-            .arg(health.audioBitrateKbps, 0, 'f', 0));
+            .arg(health.audioBitrateKbps, 0, 'f', 0)
+            + (network.isEmpty() ? QString() : "\n" + network.join("\n")));
         connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
 
     if (systemResourceLabel_) {
-        systemResourceLabel_->setText(QString("System: CPU %1 | RAM %2")
+        systemResourceLabel_->setText(QString("This PC:  processor %1,  memory %2")
             .arg(percentText(health.systemCpuPercent))
             .arg(percentText(health.systemMemoryPercent)));
         systemResourceLabel_->setStyleSheet(
@@ -5949,25 +6999,31 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         const QString lastDisconnect = health.lastPeerDisconnectReason.empty()
             ? QStringLiteral("none")
             : QString::fromStdString(health.lastPeerDisconnectReason);
-        connectionIssueLabel_->setText(QString("Drops/encode/video/audio send: %1 (%2/s) / %3 / %4 / %5 | Last disconnect: %6")
-            .arg(static_cast<qulonglong>(health.videoFramesDropped))
-            .arg(health.droppedFrameRate, 0, 'f', 1)
-            .arg(static_cast<qulonglong>(health.videoEncodeFailures + health.videoEncodeTimeouts))
-            .arg(static_cast<qulonglong>(health.videoSendFailures))
-            .arg(static_cast<qulonglong>(health.audioSendFailures))
-            .arg(lastDisconnect));
+        // Fork: colour only the lines that report a problem, not the whole block.
+        const auto issueLine = [](const QString &text, bool warn) {
+            return QString("<span style=\"color:%1\">%2</span>")
+                .arg(warn ? COLOR_YELLOW : COLOR_TEXT_DIM, text.toHtmlEscaped());
+        };
+        const qulonglong encodeFailures = health.videoEncodeFailures + health.videoEncodeTimeouts;
+        QStringList issueLines;
         if (health.packedAlphaWaitingPeers > 0) {
-            connectionIssueLabel_->setText(
-                QString("Browser alpha: %1 viewer(s) not ready for video. Use an updated VDO.Ninja viewer with WebGL enabled.\n")
-                    .arg(health.packedAlphaWaitingPeers) + connectionIssueLabel_->text());
+            issueLines << issueLine(
+                QString("Browser alpha: %1 viewer(s) not ready for video. Use an updated VDO.Ninja viewer with WebGL enabled.")
+                    .arg(health.packedAlphaWaitingPeers), true);
         }
-        const bool hasFailures = health.videoFramesDropped > 0 ||
-                                 health.videoEncodeFailures > 0 ||
-                                 health.videoEncodeTimeouts > 0 ||
-                                 health.videoSendFailures > 0 ||
-                                 health.audioSendFailures > 0 ||
-                                 health.packedAlphaWaitingPeers > 0;
-        connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(hasFailures ? COLOR_YELLOW : COLOR_TEXT_DIM));
+        issueLines << issueLine(QString("Frames dropped:  %1   (%2 per second)")
+                                    .arg(static_cast<qulonglong>(health.videoFramesDropped))
+                                    .arg(health.droppedFrameRate, 0, 'f', 1),
+                                health.videoFramesDropped > 0);
+        issueLines << issueLine(QString("Encoder failures:  %1").arg(encodeFailures), encodeFailures > 0);
+        issueLines << issueLine(QString("Send failures:  %1 video,  %2 audio")
+                                    .arg(static_cast<qulonglong>(health.videoSendFailures))
+                                    .arg(static_cast<qulonglong>(health.audioSendFailures)),
+                                health.videoSendFailures > 0 || health.audioSendFailures > 0);
+        issueLines << issueLine(QString("Last viewer disconnect:  %1").arg(lastDisconnect), false);
+        connectionIssueLabel_->setTextFormat(Qt::RichText);
+        connectionIssueLabel_->setText(issueLines.join("<br>"));
+        connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (core_ && core_->isExternalOutput()) {
         const auto status = core_->getOutputStatus();
@@ -6000,6 +7056,9 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
 }
 
 void MainWindow::setConfigControlsEnabled(bool enabled) {
+#ifdef _WIN32
+    if (inputRoutingPanel_) inputRoutingPanel_->setLocked(!enabled);
+#endif
 #ifdef __linux__
     const bool captureEditable = enabled && !(core_ && core_->hasWindowPreview());
     showCursorCheck_->setEnabled(captureEditable);
@@ -6573,7 +7632,39 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         return;
     }
 
-    if (!quitRequested_ && minimizeToTrayOnClose_) {
+    // Fork: closing the window never hides the app silently. Ask whether to
+    // quit or keep running in the tray, so nobody leaves it live by mistake.
+    bool keepInTray = false;
+    if (!quitRequested_) {
+        const bool trayPossible = minimizeToTrayOnClose_ && QSystemTrayIcon::isSystemTrayAvailable();
+        const bool busy = isLive_ || startInProgress_;
+        QMessageBox box(this);
+        box.setObjectName("closePrompt");
+        box.setWindowTitle("Close Game Capture?");
+        box.setIcon(busy ? QMessageBox::Warning : QMessageBox::Question);
+        box.setText(busy ? "You are live. Quitting stops the stream."
+                         : "Do you want to quit Game Capture?");
+        if (trayPossible)
+            box.setInformativeText("Keep running leaves it in the system tray, next to the clock, where it stays live if it is live now.");
+        auto *quitButton = box.addButton(busy ? "Stop and quit" : "Quit", QMessageBox::DestructiveRole);
+        QAbstractButton *trayButton = trayPossible ? box.addButton("Keep running in tray", QMessageBox::ActionRole) : nullptr;
+        auto *cancelButton = box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(cancelButton);
+        box.setEscapeButton(cancelButton);
+        box.exec();
+        if (box.clickedButton() == quitButton) {
+            event->ignore();
+            requestQuit();
+            return;
+        }
+        if (!trayButton || box.clickedButton() != trayButton) {
+            event->ignore();
+            return;
+        }
+        keepInTray = true;
+    }
+
+    if (keepInTray) {
         if (!trayIcon_ && QSystemTrayIcon::isSystemTrayAvailable()) {
             setupTrayIcon();
         }

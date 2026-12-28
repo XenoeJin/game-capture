@@ -28,6 +28,9 @@
 
 namespace versus::ui {
 
+class InputRoutingPanel;
+class IdleAppAudioMonitor;
+
 class MainWindowTestAccess;
 
 class MainWindow : public QMainWindow {
@@ -244,6 +247,22 @@ class MainWindow : public QMainWindow {
     QComboBox *audioChannelsSelect_ = nullptr;
     QPushButton *inputRoutingButton_ = nullptr;
     QVariantMap inputRoutes_;
+    InputRoutingPanel *inputRoutingPanel_ = nullptr;
+    void refreshInputRoutingPanel();
+    // Fork: level meters while not live.
+    IdleAppAudioMonitor *idleAppMonitor_ = nullptr;
+    float idleMicRms_ = 0.0f;
+    float idleMicPeak_ = 0.0f;
+    void updateIdleMeters();
+    // Fork: the selected camera's own sizes and frame rates.
+    std::vector<versus::video::CameraMode> cameraModes_;
+    bool cameraFpsPicked_ = false;
+    QLabel *cameraModeWarning_ = nullptr;
+    // Fork: for the new-pictures rate and the frozen-source warning.
+    uint64_t lastPicturesChanged_ = 0;
+    qint64 lastPicturesChangedAtMs_ = 0;
+    void refreshCameraModes(const QString &cameraId);
+    void populateCameraFps();
     QCheckBox *includeMicrophoneCheck_ = nullptr;
     QComboBox *microphoneDeviceSelect_ = nullptr;
     QPushButton *microphoneMuteButton_ = nullptr;

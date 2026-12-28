@@ -87,10 +87,20 @@ void StatsPanel::updateStats(const StreamStats &stats) {
         (stats.frameRateIsTarget ? " fps target" : " fps");
     if (stats.captureRate >= 0)
         rate += tr(" / %1 captured").arg(stats.captureRate, 0, 'f', 1);
+    if (stats.newPictureRate >= 0)
+        rate += tr(" / %1 new").arg(stats.newPictureRate, 0, 'f', 1);
+    // Fork: a frozen source still shows a full frame rate, so say when the picture has stopped changing.
+    const bool frozen = stats.pictureUnchangedSeconds >= 5.0 && !stats.audioOnly;
+    if (frozen)
+        rate += tr("\nPicture unchanged for %1 s. Normal for a still image; otherwise check the source.")
+                    .arg(stats.pictureUnchangedSeconds, 0, 'f', 0);
+    frameRateValue_->setStyleSheet(frozen ? QStringLiteral("color: #f1c40f; font-weight: bold;") : QString());
     frameRateValue_->setText(rate);
     frameRateValue_->setToolTip(stats.captureRate >= 0 && !stats.audioOnly
-        ? tr("Output can repeat frames. Captured counts new window frames per second, including identical pictures.")
-        : QString());
+        ? tr("Output can repeat frames. Captured counts frames arriving from the source per second, including identical pictures. New counts only pictures that differ from the one before.")
+        : stats.newPictureRate >= 0 && !stats.audioOnly
+            ? tr("Output can repeat frames. New counts only pictures that differ from the one before.")
+            : QString());
     resolutionValue_->setText(QString::number(stats.width) + "x" + QString::number(stats.height));
     if (stats.audioOnly) {
         videoBitrateValue_->setText("-");

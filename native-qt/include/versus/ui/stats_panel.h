@@ -15,6 +15,8 @@ struct StreamStats {
     double frameRate = 0.0;      // fps
     bool frameRateIsTarget = false;
     double captureRate = -1.0;
+    double newPictureRate = -1.0;          // Fork: pictures per second that differ from the one before
+    double pictureUnchangedSeconds = -1.0; // Fork: negative when unknown
     int width = 0;
     int height = 0;
     std::string codec;
