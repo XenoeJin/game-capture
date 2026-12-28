@@ -8,6 +8,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QMetaObject>
 #include <QObject>
 #include <QPointer>
@@ -783,6 +785,25 @@ int main(int argc, char *argv[]) {
     QSurfaceFormat::setDefaultFormat(surfaceFormat);
 #endif
     QApplication app(argc, argv);
+    // Fork: one window per user. Starting the app again brings the running
+    // one back (also from the tray) instead of opening a second copy. Test
+    // and automation runs with their own settings are left alone.
+    const bool singleInstance = !headless && !temporarySettings && settingsDirectory.isEmpty() &&
+                                !backgroundUi && !localControlEnabled;
+    const QString instanceName = QStringLiteral("GameCaptureFork-instance-") + qEnvironmentVariable("USERNAME");
+    if (singleInstance) {
+        QLocalSocket probe;
+        probe.connectToServer(instanceName);
+        if (probe.waitForConnected(400)) {
+#ifdef _WIN32
+            AllowSetForegroundWindow(ASFW_ANY);
+#endif
+            probe.write("show");
+            probe.waitForBytesWritten(400);
+            probe.disconnectFromServer();
+            return 0;
+        }
+    }
 #ifdef __APPLE__
     if (videoSourceMode == versus::app::VideoSourceMode::Syphon) {
         if (headless && syphonServerArg.empty()) {
@@ -1442,6 +1463,19 @@ int main(int argc, char *argv[]) {
         localControlServer->setUiCallback([&window](const QJsonObject &action) { return window.controlUi(action); });
     }
     if (backgroundUi) window.setAttribute(Qt::WA_DontShowOnScreen);
+    QLocalServer instanceServer;
+    if (singleInstance) {
+        QLocalServer::removeServer(instanceName);
+        if (instanceServer.listen(instanceName)) {
+            QObject::connect(&instanceServer, &QLocalServer::newConnection, &window, [&instanceServer, &window] {
+                while (auto *connection = instanceServer.nextPendingConnection()) connection->deleteLater();
+                if (window.isMinimized()) window.showNormal();
+                else window.show();
+                window.raise();
+                window.activateWindow();
+            });
+        }
+    }
     // Keep first launch usable on small screens and at high display scaling.
     // The content already scrolls; maximize rather than shrink its controls.
     const auto *screen = window.screen();
