@@ -104,13 +104,13 @@ static const QString COLOR_TEXT = "#eaf4ff";
 static const QString COLOR_TEXT_DIM = "#89a2ba";
 static const QString COLOR_RED = "#ff4d5a";
 static const QString COLOR_YELLOW = "#f0b84d";
-static const QString APP_WINDOW_TITLE = "Game Capture - Powered by VDO.Ninja";
+static const QString APP_WINDOW_TITLE = "Game Capture Fork (unofficial build)";
 static const QString APP_BRAND = "Game Capture";
 static const QString APP_TRAY_IDLE = "Game Capture - Idle";
 static const QString APP_TRAY_LIVE = "Game Capture - LIVE";
 static const QString APP_VERSION_TEXT = QStringLiteral(APP_VERSION);
 static const QString APP_SETTINGS_ORG = "VDO.Ninja";
-static const QString APP_SETTINGS_NAME = "Game Capture";
+static const QString APP_SETTINGS_NAME = "Game Capture Fork";
 #ifdef __APPLE__
 static const QString DEFAULT_MICROPHONE_LABEL = QStringLiteral("System default");
 #else
@@ -614,7 +614,7 @@ QString defaultLogFolderPath() {
     if (localAppData.isEmpty()) {
         localAppData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     } else {
-        localAppData = QDir(localAppData).filePath("GameCapture/logs");
+        localAppData = QDir(localAppData).filePath("GameCaptureFork/logs");
     }
     if (localAppData.isEmpty()) {
         localAppData = QDir::currentPath();
@@ -2968,7 +2968,7 @@ void MainWindow::setupUI() {
         QString cachePath;
         if (runtimeOptions_.persistedSettingsEnabled) {
             cachePath = runtimeOptions_.settingsDirectory.isEmpty()
-                ? QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/GameCapture/update-check.ini"
+                ? QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/GameCaptureFork/update-check.ini"
                 : QDir(runtimeOptions_.settingsDirectory).filePath("update-check.ini");
         }
         auto *checker = new UpdateChecker(APP_VERSION_TEXT, cachePath, this);

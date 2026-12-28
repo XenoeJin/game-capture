@@ -64,7 +64,7 @@ std::string resolveLogFilePath() {
     std::filesystem::path logDir = localAppData && *localAppData
         ? std::filesystem::path(localAppData)
         : std::filesystem::current_path();
-    logDir /= "GameCapture";
+    logDir /= "GameCaptureFork";
     logDir /= "logs";
     std::error_code ec;
     std::filesystem::create_directories(logDir, ec);

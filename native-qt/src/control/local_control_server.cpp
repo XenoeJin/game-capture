@@ -81,10 +81,10 @@ QString appDataPath(const QString &leaf) {
 #else
     QDir dir(QDir::homePath());
 #endif
-    if (!dir.exists("GameCapture")) {
-        dir.mkpath("GameCapture");
+    if (!dir.exists("GameCaptureFork")) {
+        dir.mkpath("GameCaptureFork");
     }
-    dir.cd("GameCapture");
+    dir.cd("GameCaptureFork");
     return dir.filePath(leaf);
 #endif
 }
