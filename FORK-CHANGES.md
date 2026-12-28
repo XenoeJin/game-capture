@@ -112,7 +112,7 @@ have to be re-applied by hand on the original layout. The parts:
 | Paste a VDO.Ninja link | Fills stream ID, room, password and label from a pasted link | Yes |
 | Presets | "Bridge 1080p60 stereo" and "six channels" buttons | No, specific to this set-up |
 | Audio mixer rows | Computer sound, Microphone / input and Mix rows with meters; meters run while idle | Partly (idle meters) |
-| Level meters | Three zones on a -60 to 0 dBFS peak scale: green, yellow from -18, red from -6. Bar and number both show peak | Yes |
+| Level meters | -60 to 0 dBFS peak scale with the same colour points as OBS: green, yellow from -20, red from -9. A tick holds the highest recent level for a second; the right-hand end and outline stay red for three seconds (or until clicked) after reaching -1 dBFS. Bar and number both show peak | Yes |
 | Mute on the bottom bar | "Mute mic" beside Go Live, in step with the Audio tab's button | Yes |
 | Input routing panel | Automatic or Custom. Custom picks which interface inputs feed each sent channel, with a level per input. Rows can be changed while live and the levels keep running (engine: `setLiveMicrophoneMap`, `takeInputChannelPeaks` in `versus_app`). Automatic/Custom itself is locked while live | Yes, with change 3 |
 | Six per-channel meters | Shown while live in six-channel mode, refreshed about 8 times a second | Yes |

@@ -58,6 +58,9 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QMouseEvent>
+#include <QTimerEvent>
+#include <QBasicTimer>
 #include <QPointer>
 #include <QRadioButton>
 #include <QProcess>
@@ -525,8 +528,11 @@ void installSpinWheelGuard(QSpinBox *spin) {
     spin->installEventFilter(new SpinWheelGuard(spin));
 }
 
-// Fork: level meter in three zones on a -60 to 0 dBFS scale: green below
-// -18 dBFS, yellow from -18, red from -6. The zones are drawn faintly when
+// Fork: level meter on a -60 to 0 dBFS peak scale, with the same colour points
+// as OBS: green below -20 dBFS, yellow from -20, red from -9. A thin tick holds
+// the highest recent level for a second, and the right-hand end lights up for
+// three seconds (or until clicked) when the level reaches -1 dBFS, since a
+// clip is too short to see on a moving bar. The zones are drawn faintly when
 // empty so the thresholds can be seen at rest.
 class LevelMeter final : public QProgressBar {
   public:
@@ -534,6 +540,22 @@ class LevelMeter final : public QProgressBar {
 
   protected:
     void paintEvent(QPaintEvent *) override {
+        const double span = maximum() - minimum();
+        const double level = span > 0 ? std::clamp((value() - minimum()) / span, 0.0, 1.0) : 0.0;
+        if (level >= held_ || !heldAt_.isValid() || heldAt_.elapsed() > 1000) {
+            held_ = level;
+            heldAt_.start();
+        }
+        if (level >= kClip) {
+            clipped_ = true;
+            clippedAt_.start();
+        } else if (clipped_ && clippedAt_.elapsed() > 3000) {
+            clipped_ = false;
+        }
+        // Keep repainting while something is held, even if the value stops changing.
+        if ((held_ > level || clipped_) && !repaint_.isActive()) repaint_.start(100, this);
+        if (held_ <= level && !clipped_ && repaint_.isActive()) repaint_.stop();
+
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const QRectF frame = QRectF(rect()).adjusted(.5, .5, -.5, -.5);
@@ -541,10 +563,8 @@ class LevelMeter final : public QProgressBar {
         outline.addRoundedRect(frame, 4, 4);
         painter.fillPath(outline, QColor("#0d1620"));
         painter.setClipPath(outline);
-        const double span = maximum() - minimum();
-        const double level = span > 0 ? std::clamp((value() - minimum()) / span, 0.0, 1.0) : 0.0;
         struct Zone { double from, to; const char *color; };
-        for (const Zone &zone : {Zone{0.0, 0.7, "#2ecc71"}, Zone{0.7, 0.9, "#f0b84d"}, Zone{0.9, 1.0, "#ff4d5a"}}) {
+        for (const Zone &zone : {Zone{0.0, kYellow, "#2ecc71"}, Zone{kYellow, kRed, "#f0b84d"}, Zone{kRed, 1.0, "#ff4d5a"}}) {
             const double gap = zone.from > 0 ? 1.5 : 0.0;
             const double left = frame.left() + frame.width() * zone.from + gap;
             const double right = frame.left() + frame.width() * zone.to;
@@ -557,10 +577,40 @@ class LevelMeter final : public QProgressBar {
                 if (lit > left) painter.fillRect(QRectF(left, frame.top(), lit - left, frame.height()), colour);
             }
         }
+        if (held_ > level && held_ > 0.0) {
+            const double x = frame.left() + frame.width() * held_;
+            painter.fillRect(QRectF(std::min(x, frame.right() - 2.0), frame.top(), 2.0, frame.height()),
+                             QColor(held_ >= kRed ? "#ff4d5a" : held_ >= kYellow ? "#f0b84d" : "#2ecc71"));
+        }
+        if (clipped_) {
+            const double width = std::min(8.0, frame.width() * 0.08);
+            painter.fillRect(QRectF(frame.right() - width, frame.top(), width, frame.height()), QColor("#ff1f30"));
+        }
         painter.setClipping(false);
-        painter.setPen(QColor("#2f4254"));
+        painter.setPen(QColor(clipped_ ? "#ff1f30" : "#2f4254"));
         painter.drawPath(outline);
     }
+
+    void timerEvent(QTimerEvent *event) override {
+        if (event->timerId() == repaint_.timerId()) update();
+        else QProgressBar::timerEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        clipped_ = false;
+        update();
+        QProgressBar::mousePressEvent(event);
+    }
+
+  private:
+    static constexpr double kYellow = 40.0 / 60.0; // -20 dBFS
+    static constexpr double kRed = 51.0 / 60.0;    // -9 dBFS
+    static constexpr double kClip = 0.98;          // about -1 dBFS
+    double held_ = 0.0;
+    QElapsedTimer heldAt_;
+    bool clipped_ = false;
+    QElapsedTimer clippedAt_;
+    QBasicTimer repaint_;
 };
 
 #ifdef _WIN32
@@ -7008,7 +7058,7 @@ void MainWindow::updateAudioMeter(QProgressBar *meter, QLabel *label, float rms,
     }
 
     // Fork: bar and number both show the peak in dBFS, so the colour zones
-    // (yellow from -18, red from -6) mean the same thing on every meter.
+    // (yellow from -20, red from -9) mean the same thing on every meter.
     const float level = std::max(rms, peak);
     double db = (level > 1.0e-6f) ? (20.0 * std::log10(static_cast<double>(level))) : -90.0;
     db = std::clamp(db, -90.0, 0.0);
