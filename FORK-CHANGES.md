@@ -128,8 +128,11 @@ have to be re-applied by hand on the original layout. The parts:
 
 - vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.
 - A real multi-input audio interface.
-- Long streams; picture/sound sync; colour accuracy.
-- The project's own automated tests have not been run against the fork.
+- Picture/sound sync over long streams; colour accuracy.
+- Automated tests: all 24 suites pass on Windows (`tests-build.ps1` in the folder above the repository).
+  `tests/test_main_window.cpp` was updated for the fork's settings name, tabbed pages and wording; each
+  changed check is marked `Fork:`. It has not been run against the unchanged 0.2.71 source here.
+- A two-hour stream held 60 fps; the app's memory grew by about 70 MB over it (cause not yet found).
 - Linux and macOS builds.
 
 ## Working on the fork

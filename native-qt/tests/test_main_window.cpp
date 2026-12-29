@@ -19,7 +19,10 @@
 #include <QCheckBox>
 #include <QDir>
 #include <QProgressBar>
+#include <QAbstractButton>
+#include <QLayout>
 #include <QScrollArea>
+#include <QTabWidget>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -219,6 +222,12 @@ bool positionWheelTarget(QScrollArea *scrollArea, QWidget *target) {
         lower,
         upper);
     scrollBar->setValue(desired);
+    // Fork: a page can be wider than the small test window, so bring the
+    // target into view sideways as well.
+    if (auto *across = scrollArea->horizontalScrollBar(); across && across->maximum() > across->minimum()) {
+        across->setValue(std::clamp(targetInContent.x() - (scrollArea->viewport()->width() / 2),
+                                    across->minimum(), across->maximum()));
+    }
     QCoreApplication::processEvents();
 
     const QPoint globalCenter = target->mapToGlobal(target->rect().center());
@@ -227,6 +236,35 @@ bool positionWheelTarget(QScrollArea *scrollArea, QWidget *target) {
         scrollArea->viewport()->size());
     return viewportGlobalRect.adjusted(2, 2, -2, -2).contains(globalCenter) &&
         widgetIsOrDescendsFrom(QApplication::widgetAt(globalCenter), target);
+}
+
+// Fork: the controls live on tabs, each with its own scrolling page. Switch to
+// the tab that holds the target, open any collapsed section around it, and
+// return that page's scroll area.
+QScrollArea *scrollAreaFor(QWidget *window, QWidget *target) {
+    if (!window || !target) return nullptr;
+    auto *tabs = window->findChild<QTabWidget *>("mainTabs");
+    if (!tabs) return nullptr;
+    for (int i = 0; i < tabs->count(); ++i) {
+        auto *scroll = qobject_cast<QScrollArea *>(tabs->widget(i));
+        if (!scroll || !scroll->widget() || !scroll->widget()->isAncestorOf(target)) continue;
+        tabs->setCurrentIndex(i);
+        for (QWidget *w = target->parentWidget(); w; w = w->parentWidget()) {
+            if (!w->property("forkCollapsible").toBool()) continue;
+            if (auto *toggle = qobject_cast<QAbstractButton *>(w->property("forkToggle").value<QObject *>()))
+                toggle->setChecked(true);
+        }
+        // Leave room above and below the page's controls, so a control at the
+        // very top or bottom can still be wheeled past in both directions.
+        if (auto *layout = scroll->widget()->layout(); layout && !scroll->property("testPadded").toBool()) {
+            const QMargins m = layout->contentsMargins();
+            layout->setContentsMargins(m.left(), m.top() + 300, m.right(), m.bottom() + 300);
+            scroll->setProperty("testPadded", true);
+        }
+        QCoreApplication::processEvents();
+        return scroll;
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -332,7 +370,7 @@ void TestMainWindow::cleanupTestCase() {
 }
 
 void TestMainWindow::init() {
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.clear();
     settings.sync();
 
@@ -347,9 +385,9 @@ void TestMainWindow::cleanup() {
 
 void TestMainWindow::testInitialState() {
     QVERIFY(window_ != nullptr);
-    QCOMPARE(window_->windowTitle(), QString("Game Capture - Powered by VDO.Ninja"));
+    QCOMPARE(window_->windowTitle(), QString("Game Capture Fork (unofficial build)"));
     QVERIFY(window_->width() >= 900);
-    QVERIFY(window_->height() <= 760);
+    QVERIFY(window_->height() <= 860);  // Fork: starts at 1120x820.
 }
 
 void TestMainWindow::testCustomResolutionPersistence() {
@@ -358,7 +396,7 @@ void TestMainWindow::testCustomResolutionPersistence() {
     QVERIFY(resolution->findData("3840x2160") >= 0);
     QCOMPARE(resolution->currentText(), QString("1280x720"));
     resolution->setEditText(" 3440 X 1440 ");
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
     for (const auto &invalid : {"", "1921x1080", "8192x8192", "0x0", "-1920x1080", "1920x", "160x89"}) {
         resolution->setEditText(QString::fromLatin1(invalid));
@@ -390,7 +428,7 @@ void TestMainWindow::testGoLiveButtonDisabledInitially() {
     auto *goLiveButton = window_->findChild<QPushButton *>("goLiveButton");
     QVERIFY(goLiveButton != nullptr);
     QVERIFY(!goLiveButton->isEnabled());  // Should be disabled initially
-    QCOMPARE(goLiveButton->text(), QString("SELECT A SOURCE"));
+    QCOMPARE(goLiveButton->text(), QString("GO LIVE"));  // Fork: the label stays the same; the button is greyed out.
     QCOMPARE(goLiveButton->accessibleName(), QString("Go live unavailable"));
     QVERIFY(goLiveButton->accessibleDescription().contains("Select a video source"));
     QVERIFY(goLiveButton->toolTip().contains("Select a video source"));
@@ -491,7 +529,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     QCoreApplication::processEvents();
     QVERIFY(goLiveButton->isEnabled());
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("test/obsoleteValue", "remove-me");
     settings.sync();
 
@@ -511,8 +549,8 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     QCOMPARE(remoteToken->text(), QString());
     QCOMPARE(windowList->selectedWindowId(), QString());
     QVERIFY(!goLiveButton->isEnabled());
-    QCOMPARE(goLiveButton->text(), QString("SELECT A SOURCE"));
-    QCOMPARE(window_->size(), QSize(980, 720));
+    QCOMPARE(goLiveButton->text(), QString("GO LIVE"));  // Fork: the label stays the same; the button is greyed out.
+    QCOMPARE(window_->size(), QSize(1120, 820));
     QVERIFY(resetAction->isEnabled());
 
     settings.sync();
@@ -559,8 +597,8 @@ void TestMainWindow::testInputFieldsExist() {
     for (auto *lineEdit : lineEdits) {
         QString placeholder = lineEdit->placeholderText();
         if (placeholder.contains("Room")) hasRoomPlaceholder = true;
-        if (placeholder.contains("Password")) hasPasswordPlaceholder = true;
-        if (placeholder.contains("label", Qt::CaseInsensitive)) hasLabelPlaceholder = true;
+        if (lineEdit->objectName() == "passwordInput") hasPasswordPlaceholder = true;  // Fork: reworded placeholder.
+        if (lineEdit->objectName() == "streamLabelInput") hasLabelPlaceholder = true;
     }
 
     QVERIFY2(hasRoomPlaceholder, "Room input not found");
@@ -755,7 +793,7 @@ void TestMainWindow::testPersistedCameraOptions() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("video/sourceMode", "camera");
     settings.setValue("camera/resolution", "1280x720");
     settings.setValue("camera/fps", 24);
@@ -778,7 +816,7 @@ void TestMainWindow::testPersistedTextureSourceUsesNoAudio() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("video/sourceMode", textureSourceMode);
     settings.setValue("audio/source", "selected-window");
     settings.sync();
@@ -797,7 +835,7 @@ void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("video/sourceMode", "camera");
     settings.setValue("audio/source", "selected-window");
     settings.sync();
@@ -818,7 +856,7 @@ void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
 void TestMainWindow::testMissingSavedMicrophoneDisablesCapture() {
     delete window_;
     window_ = nullptr;
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("audio/source", "default-microphone");
     settings.setValue("audio/includeMicrophone", true);
     settings.setValue("audio/microphoneDeviceId", "disconnected-fixture-device");
@@ -990,7 +1028,7 @@ void TestMainWindow::testPersistedIceModePreserved() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("network/iceMode", savedMode);
     settings.sync();
 
@@ -1004,7 +1042,7 @@ void TestMainWindow::testInvalidPersistedIceModeDefaultsToAuto() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.setValue("network/iceMode", "invalid-mode");
     settings.sync();
 
@@ -1048,7 +1086,7 @@ void TestMainWindow::testAudioEncodingPersistenceAndReset() {
     auto *red = window_->findChild<QCheckBox *>("audioRedCheck");
     auto *toggle = window_->findChild<QCheckBox *>("audioEncodingToggle");
     QVERIFY(codec && red && toggle);
-    QVERIFY(!toggle->isChecked());
+    QVERIFY(toggle->isChecked());  // Fork: the audio encoding settings are always shown.
     QVERIFY(bitrate && channels);
     QCOMPARE(bitrate->value(), 128);
     QCOMPARE(channels->currentData().toInt(), 2);
@@ -1066,7 +1104,7 @@ void TestMainWindow::testAudioEncodingPersistenceAndReset() {
     red = window_->findChild<QCheckBox *>("audioRedCheck");
     QCOMPARE(codec->currentData().toString(), QString("pcm"));
     QVERIFY(!red->isChecked() && !red->isEnabled());
-    QVERIFY(!window_->findChild<QCheckBox *>("audioEncodingToggle")->isChecked());
+    QVERIFY(window_->findChild<QCheckBox *>("audioEncodingToggle")->isChecked());
     codec->setCurrentIndex(codec->findData("opus"));
     QCOMPARE(bitrate->value(), 320);
     QCOMPARE(channels->currentData().toInt(), 1);
@@ -1235,7 +1273,7 @@ void TestMainWindow::testRoomQualityUnavailableUi() {
     QCOMPARE(accessible->text(QAccessible::Description),
              kRoomQualityUnavailableAccessibleDescription);
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.sync();
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), true);
 
@@ -1259,7 +1297,7 @@ void TestMainWindow::testRoomQualityLatentPreferenceSurvivesRestart() {
     QCoreApplication::processEvents();
     QCOMPARE(roomQualityToggles.count(), 0);
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.sync();
     QCOMPARE(settings.value("video/codec").toString(), QStringLiteral("vp9"));
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), true);
@@ -1300,7 +1338,7 @@ void TestMainWindow::testRoomQualityFalsePreferenceRemainsFalse() {
     QVERIFY(!roomQuality->isChecked());
     QCOMPARE(roomQualityToggles.count(), 0);
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.sync();
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), false);
 }
@@ -1353,7 +1391,7 @@ void TestMainWindow::testRoomQualityStartUsesLatentPreference() {
     encoder->setCurrentIndex(encoder->findData(QStringLiteral("software")));
     QCoreApplication::processEvents();
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.sync();
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), requested);
 
@@ -1486,7 +1524,7 @@ void TestMainWindow::testRoomQualityUnavailableStartupPersistence() {
 
     delete window_;
     window_ = nullptr;
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.clear();
     settings.setValue("video/codec", codecValue);
     settings.setValue("video/encoderMode", QStringLiteral("software"));
@@ -1502,7 +1540,7 @@ void TestMainWindow::testRoomQualityUnavailableStartupPersistence() {
     auto *encoder = window_->findChild<QComboBox *>("encoderSelect");
     QLineEdit *label = nullptr;
     for (auto *candidate : window_->findChildren<QLineEdit *>()) {
-        if (candidate->placeholderText() == QStringLiteral("Stream label (optional)")) {
+        if (candidate->objectName() == QStringLiteral("streamLabelInput")) {
             label = candidate;
             break;
         }
@@ -1657,7 +1695,7 @@ void TestMainWindow::testRoomQualityCodecSyncPreservesAlphaAndEncoder() {
     const bool unavailableBeforeRestart =
         !roomQuality->isEnabled() && !roomQuality->isChecked();
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.sync();
     QCOMPARE(settings.value("video/codec").toString(), codecValue);
     QCOMPARE(settings.value("video/encoderMode").toString(), QStringLiteral("software"));
@@ -1828,7 +1866,7 @@ void TestMainWindow::testRoomQualityH265LatentAlphaEffectiveUi() {
     QCoreApplication::processEvents();
     const QString previewText = preview->text();
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture Fork");
     settings.sync();
     QCOMPARE(settings.value("video/codec").toString(), QStringLiteral("h265"));
     QCOMPARE(settings.value("video/encoderMode").toString(), QStringLiteral("software"));
@@ -1877,8 +1915,7 @@ void TestMainWindow::testPasswordInputDefaults() {
     auto *passwordInput = window_->findChild<QLineEdit*>("passwordInput");
     QVERIFY(passwordInput != nullptr);
     QVERIFY(passwordInput->text().isEmpty());
-    QVERIFY(passwordInput->placeholderText().contains("leave blank", Qt::CaseInsensitive));
-    QVERIFY(passwordInput->placeholderText().contains("false", Qt::CaseInsensitive));
+    QVERIFY(passwordInput->placeholderText().contains("Blank uses the default", Qt::CaseInsensitive));
     QCOMPARE(passwordInput->echoMode(), QLineEdit::Password);
 
     auto *passwordReveal = window_->findChild<QPushButton*>("passwordRevealButton");
@@ -1912,11 +1949,14 @@ void TestMainWindow::testClosedComboBoxesIgnoreWheel() {
     QVERIFY(iceModeCombo->count() > 1);
 
     advancedToggle->setChecked(true);
-    window_->resize(window_->minimumSize());
+    // Fork: the tabbed pages are short, so make the window small enough that
+    // every page has to scroll. It also has to fit the 800x800 test screen.
+    window_->setMinimumSize(320, 240);
+    window_->resize(780, 340);
     window_->show();
     QCoreApplication::processEvents();
 
-    auto *scrollArea = window_->findChild<QScrollArea *>();
+    auto *scrollArea = scrollAreaFor(window_, iceModeCombo);
     QVERIFY(scrollArea != nullptr);
     auto *scrollBar = scrollArea->verticalScrollBar();
     QVERIFY(scrollBar != nullptr);
@@ -1938,7 +1978,12 @@ void TestMainWindow::testClosedComboBoxesIgnoreWheel() {
         iceModeCombo->setCurrentIndex(expectedIndex);
         iceModeCombo->clearFocus();
         focusAnchor->setFocus(Qt::MouseFocusReason);
-        scrollBar->setValue(middleScrollPosition);
+        // Fork: bring the list under the wheel position; the page's middle is
+        // not where it sits any more.
+        if (!positionWheelTarget(scrollArea, iceModeCombo)) {
+            contractFailures.append(
+                QString("%1 setup could not position the list under the wheel coordinate").arg(direction));
+        }
         QCoreApplication::processEvents();
 
         if (!focusAnchor->hasFocus() || iceModeCombo->hasFocus()) {
@@ -2005,11 +2050,22 @@ void TestMainWindow::testClosedSpinBoxesIgnoreWheel() {
     QVERIFY(focusAnchor != nullptr);
     advancedToggle->setChecked(true);
 
-    window_->resize(window_->minimumSize());
+    // Fork: the tabbed pages are short, so make the window small enough that
+    // every page has to scroll. It also has to fit the 800x800 test screen.
+    window_->setMinimumSize(320, 240);
+    window_->resize(780, 340);
     window_->show();
     QCoreApplication::processEvents();
 
-    auto *scrollArea = window_->findChild<QScrollArea *>();
+    // Fork: the custom bitrate box is hidden until the Custom preset is chosen.
+    if (objectName == QStringLiteral("customBitrateSpin")) {
+        auto *bitrateCombo = window_->findChild<QComboBox *>("bitrateSelect");
+        QVERIFY(bitrateCombo != nullptr);
+        bitrateCombo->setCurrentIndex(bitrateCombo->findText("Custom", Qt::MatchContains));
+        QCoreApplication::processEvents();
+    }
+    auto *scrollArea = scrollAreaFor(
+        window_, versus::ui::MainWindowTestAccess::wheelContractSpinBox(*window_, objectName));
     QVERIFY(scrollArea != nullptr);
     auto *scrollBar = scrollArea->verticalScrollBar();
     QVERIFY(scrollBar != nullptr);
@@ -2144,11 +2200,22 @@ void TestMainWindow::testFocusedSpinBoxesUseNativeWheel() {
     QVERIFY(advancedToggle != nullptr);
     advancedToggle->setChecked(true);
 
-    window_->resize(window_->minimumSize());
+    // Fork: the tabbed pages are short, so make the window small enough that
+    // every page has to scroll. It also has to fit the 800x800 test screen.
+    window_->setMinimumSize(320, 240);
+    window_->resize(780, 340);
     window_->show();
     QCoreApplication::processEvents();
 
-    auto *scrollArea = window_->findChild<QScrollArea *>();
+    // Fork: the custom bitrate box is hidden until the Custom preset is chosen.
+    if (objectName == QStringLiteral("customBitrateSpin")) {
+        auto *bitrateCombo = window_->findChild<QComboBox *>("bitrateSelect");
+        QVERIFY(bitrateCombo != nullptr);
+        bitrateCombo->setCurrentIndex(bitrateCombo->findText("Custom", Qt::MatchContains));
+        QCoreApplication::processEvents();
+    }
+    auto *scrollArea = scrollAreaFor(
+        window_, versus::ui::MainWindowTestAccess::wheelContractSpinBox(*window_, objectName));
     QVERIFY(scrollArea != nullptr);
     auto *scrollBar = scrollArea->verticalScrollBar();
     QVERIFY(scrollBar != nullptr);
@@ -2200,11 +2267,22 @@ void TestMainWindow::testDisabledSpinBoxesPassWheelToPage() {
     QVERIFY(advancedToggle != nullptr);
     advancedToggle->setChecked(true);
 
-    window_->resize(window_->minimumSize());
+    // Fork: the tabbed pages are short, so make the window small enough that
+    // every page has to scroll. It also has to fit the 800x800 test screen.
+    window_->setMinimumSize(320, 240);
+    window_->resize(780, 340);
     window_->show();
     QCoreApplication::processEvents();
 
-    auto *scrollArea = window_->findChild<QScrollArea *>();
+    // Fork: the custom bitrate box is hidden until the Custom preset is chosen.
+    if (objectName == QStringLiteral("customBitrateSpin")) {
+        auto *bitrateCombo = window_->findChild<QComboBox *>("bitrateSelect");
+        QVERIFY(bitrateCombo != nullptr);
+        bitrateCombo->setCurrentIndex(bitrateCombo->findText("Custom", Qt::MatchContains));
+        QCoreApplication::processEvents();
+    }
+    auto *scrollArea = scrollAreaFor(
+        window_, versus::ui::MainWindowTestAccess::wheelContractSpinBox(*window_, objectName));
     QVERIFY(scrollArea != nullptr);
     auto *scrollBar = scrollArea->verticalScrollBar();
     QVERIFY(scrollBar != nullptr);
@@ -2340,18 +2418,13 @@ void TestMainWindow::testAdvancedPanelResizesWindowWhenClosed() {
     QTRY_VERIFY_WITH_TIMEOUT(window_->isVisible(), 1000);
     QCoreApplication::processEvents();
 
-    // Advanced controls are hidden by default.
+    // Fork: there is no advanced panel. The viewer limit sits on its own tab,
+    // out of sight on the first tab and visible once its tab is opened.
     QVERIFY(!advancedToggle->isChecked());
+    QVERIFY(!advancedToggle->isVisible());
     QVERIFY(!viewerLimit->isVisible());
-
-    // Toggling advanced settings should show/hide advanced controls.
-    advancedToggle->setChecked(true);
-    QTRY_VERIFY_WITH_TIMEOUT(advancedToggle->isChecked(), 1000);
+    QVERIFY(scrollAreaFor(window_, viewerLimit) != nullptr);
     QTRY_VERIFY_WITH_TIMEOUT(viewerLimit->isVisible(), 1000);
-
-    advancedToggle->setChecked(false);
-    QTRY_VERIFY_WITH_TIMEOUT(!advancedToggle->isChecked(), 1000);
-    QTRY_VERIFY_WITH_TIMEOUT(!viewerLimit->isVisible(), 1000);
 }
 
 void TestMainWindow::testRemoteControlControls() {
@@ -2389,7 +2462,7 @@ void TestMainWindow::testCustomBitrateControl() {
     auto spinBoxes = window_->findChildren<QSpinBox*>();
     QSpinBox *customBitrate = nullptr;
     for (auto *spin : spinBoxes) {
-        if (spin->suffix().contains("kbps", Qt::CaseInsensitive)) {
+        if (spin->objectName() == "customBitrateSpin") {  // Fork: other kbps boxes come first.
             customBitrate = spin;
             break;
         }
@@ -2446,13 +2519,12 @@ void TestMainWindow::testConnectionHealthPanelExists() {
     QVERIFY(mediaLabel != nullptr);
     QVERIFY(systemLabel != nullptr);
     QVERIFY(issueLabel != nullptr);
-    QVERIFY(healthLabel->text().contains("ICE"));
-    QVERIFY(healthLabel->text().contains("Selected path"));
-    QVERIFY(mediaLabel->text().contains("Codec"));
-    QVERIFY(systemLabel->text().contains("System"));
-    QVERIFY(systemLabel->text().contains("CPU"));
-    QVERIFY(systemLabel->text().contains("RAM"));
-    QVERIFY(issueLabel->text().contains("Drops/encode/video/audio send"));
+    // Fork: the statistics are written in plain words while live, and the
+    // panel only says "Not live." before a stream starts.
+    QCOMPARE(healthLabel->text(), QString("Not live."));
+    QVERIFY(mediaLabel->text().isEmpty());
+    QVERIFY(systemLabel->text().isEmpty());
+    QVERIFY(issueLabel->text().isEmpty());
 }
 
 void TestMainWindow::testEncoderStatusLabelExists() {

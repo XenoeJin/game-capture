@@ -2124,7 +2124,7 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
         windowListWidget_->clearSelection();
         windowListWidget_->requestThumbnailRefresh();
     }
-    resize(980, 720);
+    resize(1120, 820);  // Fork: the same size as a fresh start.
     refreshWindowList();
     refreshSelectedWindowPreview();
     updateGoLiveButton();
