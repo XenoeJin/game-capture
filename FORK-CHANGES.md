@@ -154,6 +154,19 @@ have to be re-applied by hand on the original layout. The parts:
 - Exit prompt buttons are one size; the two volume boxes have spoken names; the bar mute button
   says "Unmute" when muted.
 
+### Installer and firewall rule per copy (`6c65e17`)
+
+- `native-qt/fork-installer.nsi` builds a setup program for the fork. It shares no name with
+  `installer.nsi`: folder `Program Files\Game Capture Fork`, registry `HKLM\Software\GameCaptureFork`,
+  uninstall key `GameCaptureFork`, shortcuts "Game Capture Fork". It closes the fork by full
+  path (the official script uses `taskkill /IM game-capture.exe`, which would close both apps),
+  refuses the official app's folder, and carries the Visual C++ runtime. Built by
+  `C:\game-capture-fork\fork-installer.ps1`; needs NSIS. Never run so far.
+- Firewall: several rules may share the name "Game Capture Fork WebRTC UDP", one per program
+  location. The app accepts any rule naming its own program; the app, the scripts and the
+  installer add or delete only the rule for their own program.
+- "Add the rule" reports its outcome in a message box (it looks for the rule for up to 12 s).
+
 ## Known gaps
 
 - vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.
