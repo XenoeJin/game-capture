@@ -4198,8 +4198,22 @@ void MainWindow::setupUI() {
     // Jin's choice: 160 kbps. With RED on (5 ms packets) it measured 4.68 against 4.71 at 192 (RESULTS.md).
     addPreset("Bridge 1080p60 stereo", "presetBridgeStereo", 2, 160);
     addPreset("Bridge 1080p60 six channels", "presetBridgeSixChannel", 6, 510);
+    // Fork: your own presets (the original's saved profiles) as buttons, and a button to save one.
+    customPresetLayout_ = new QHBoxLayout();
+    customPresetLayout_->setSpacing(8);
+    presetRow->addLayout(customPresetLayout_);
+    savePresetButton_ = new QPushButton("Save as preset...", this);
+    savePresetButton_->setObjectName("presetSave");
+    savePresetButton_->setEnabled(runtimeOptions_.persistedSettingsEnabled);
+    connect(savePresetButton_, &QPushButton::clicked, this, &MainWindow::saveStreamProfileInteractive);
+    presetRow->addWidget(savePresetButton_);
+    if (runtimeOptions_.persistedSettingsEnabled) rebuildCustomPresetButtons();
     auto *presetHint = new QLabel("Fills in the video, audio and connection settings. Change anything afterwards on the tabs.", this);
     presetHint->setStyleSheet(helpStyle);
+    // The hint gives way to preset buttons instead of widening the window.
+    presetHint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    presetHint->setMinimumWidth(0);
+    presetHint->setToolTip(presetHint->text());
     presetRow->addWidget(presetHint, 1);
     layout->insertLayout(0, presetRow);
 
@@ -5126,58 +5140,134 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     return options;
 }
 
+// Fork: only media settings belong to a profile. The selected source, microphone, destination,
+// credentials and local executable paths stay as they are. One list of controls serves the
+// Profiles menu and the preset row, so both save and load the same things.
+namespace {
+struct ProfileControls {
+    QList<QComboBox *> choices;
+    QList<QSpinBox *> numbers;
+    QList<QCheckBox *> switches;
+};
+}  // namespace
+
+void MainWindow::saveStreamProfileInteractive() {
+    const ProfileControls c{
+        {fpsSelect_, cameraResolutionSelect_, cameraFpsSelect_, bitrateSelect_, encoderSelect_, codecSelect_,
+         audioChannelsSelect_, audioCodecSelect_},
+        {customBitrateSpin_, audioBitrateSpin_, primaryAudioGainSpin_, microphoneAudioGainSpin_},
+        {audioLimiterCheck_, audioRedCheck_, freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_,
+         viewerFallbackCheck_, videoFecCheck_, videoPacingCheck_}};
+    auto profiles = makeUiSettings().value("streamProfiles").toMap();
+    const auto resolution = canonicalResolution(resolutionSelect_->currentText());
+    if (resolution.isEmpty()) { updateStatus("Enter a valid resolution first.", "error"); return; }
+    const auto name = QInputDialog::getText(this, "Save preset", "Preset name").trimmed();
+    if (name.isEmpty() || !configControlsEnabled_) return;
+    if (profiles.contains(name) && QMessageBox::question(this, "Replace preset",
+            "Replace the saved settings for this preset?", QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No) != QMessageBox::Yes) return;
+    QVariantMap values;
+    values.insert("resolution", resolution);
+    for (auto *box : c.choices) values.insert(box->objectName(), box->currentData());
+    for (auto *spin : c.numbers) values.insert(spin->objectName(), spin->value());
+    for (auto *box : c.switches) values.insert(box->objectName(), box->isChecked());
+    profiles.insert(name, values);
+    makeUiSettings().setValue("streamProfiles", profiles);
+    rebuildCustomPresetButtons();
+    updateStatus("Preset saved: " + name, "ready");
+}
+
+void MainWindow::applyStreamProfile(const QVariantMap &values, const QString &name) {
+    if (!configControlsEnabled_ || isLive_ || startInProgress_ || stopInProgress_) {
+        updateStatus("Stop the stream before applying a preset", "connecting");
+        return;
+    }
+    const ProfileControls c{
+        {fpsSelect_, cameraResolutionSelect_, cameraFpsSelect_, bitrateSelect_, encoderSelect_, codecSelect_,
+         audioChannelsSelect_, audioCodecSelect_},
+        {customBitrateSpin_, audioBitrateSpin_, primaryAudioGainSpin_, microphoneAudioGainSpin_},
+        {audioLimiterCheck_, audioRedCheck_, freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_,
+         viewerFallbackCheck_, videoFecCheck_, videoPacingCheck_}};
+    const auto resolution = canonicalResolution(values.value("resolution").toString());
+    if (resolution.isEmpty()) return;
+    loadingPersistedSettings_ = true;
+    restoreComboByData(resolutionSelect_, resolution);
+    resolutionSelect_->setEditText(resolution);
+    for (auto *box : c.choices) restoreComboByData(box, values.value(box->objectName()));
+    for (auto *spin : c.numbers)
+        spin->setValue(values.value(spin->objectName(), spin->value()).toInt());
+    for (auto *box : c.switches)
+        box->setChecked(values.value(box->objectName(), box->isChecked()).toBool());
+    syncCodecUiState();
+    updateAudioEncodingControls();
+    loadingPersistedSettings_ = false;
+    savePersistedSettings();
+    updateStatus("Preset applied: " + name, "ready");
+    updateGoLiveButton();
+}
+
+// Fork: one button per saved preset beside the two built-in ones. Right-click replaces or
+// deletes it. The first few are shown; all of them are in the Profiles menu.
+void MainWindow::rebuildCustomPresetButtons() {
+    if (!customPresetLayout_) return;
+    while (auto *item = customPresetLayout_->takeAt(0)) {
+        if (auto *widget = item->widget()) widget->deleteLater();
+        delete item;
+    }
+    const auto profiles = makeUiSettings().value("streamProfiles").toMap();
+    int shown = 0;
+    for (auto it = profiles.cbegin(); it != profiles.cend() && shown < 4; ++it, ++shown) {
+        const QString name = it.key();
+        const QVariantMap values = it.value().toMap();
+        auto *button = new QPushButton(QString(name).replace("&", "&&"), this);
+        button->setObjectName("presetCustom");
+        button->setAccessibleName("Preset: " + name);
+        button->setToolTip(QString("Your saved preset. Sets %1 at %2 fps, %3 kbps video, %4 kbps sound and the other "
+                                   "video and sound settings saved with it. Right-click to replace or delete.")
+                               .arg(values.value("resolution").toString())
+                               .arg(values.value("fpsSelect").toString())
+                               .arg(values.value("bitrateSelect").toInt() > 0
+                                        ? values.value("bitrateSelect").toString()
+                                        : values.value("customBitrateSpin").toString())
+                               .arg(values.value("audioBitrateSpin").toString()));
+        connect(button, &QPushButton::clicked, this, [this, values, name] { applyStreamProfile(values, name); });
+        button->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(button, &QPushButton::customContextMenuRequested, this, [this, button, name](const QPoint &pos) {
+            QMenu menu(this);
+            auto *remove = menu.addAction("Delete preset \"" + name + "\"");
+            if (menu.exec(button->mapToGlobal(pos)) != remove) return;
+            if (QMessageBox::question(this, "Delete preset", "Delete the preset \"" + name + "\"?",
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+            auto all = makeUiSettings().value("streamProfiles").toMap();
+            all.remove(name);
+            makeUiSettings().setValue("streamProfiles", all);
+            updateStatus("Preset deleted: " + name, "ready");
+            // The button that opened this menu is deleted by the rebuild, so do it afterwards.
+            QTimer::singleShot(0, this, &MainWindow::rebuildCustomPresetButtons);
+        });
+        customPresetLayout_->addWidget(button);
+    }
+    if (savePresetButton_) {
+        savePresetButton_->setToolTip(profiles.size() > 4
+            ? QString("Saves the current video and sound settings under a name. %1 presets are saved; the first four "
+                      "have buttons here and all of them are in the Profiles menu.").arg(profiles.size())
+            : QString("Saves the current video and sound settings under a name and adds a button for it here. "
+                      "The source, microphone and destination are not part of a preset."));
+    }
+}
+
 void MainWindow::rebuildProfilesMenu() {
     profilesMenu_->clear();
-    // Only media settings belong to a profile. Keep the selected source,
-    // microphone, destination, credentials and local executable paths intact.
-    const QList<QComboBox *> choices{fpsSelect_, cameraResolutionSelect_, cameraFpsSelect_,
-        bitrateSelect_, encoderSelect_, codecSelect_, audioChannelsSelect_, audioCodecSelect_};
-    const QList<QSpinBox *> numbers{customBitrateSpin_, audioBitrateSpin_, primaryAudioGainSpin_,
-        microphoneAudioGainSpin_};
-    const QList<QCheckBox *> switches{audioLimiterCheck_, audioRedCheck_, freshFramesCheck_,
-        protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_, videoPacingCheck_};
     auto profiles = makeUiSettings().value("streamProfiles").toMap();
     auto *save = profilesMenu_->addAction("Save current settings...");
-    connect(save, &QAction::triggered, this, [this, choices, numbers, switches, profiles]() mutable {
-        const auto resolution = canonicalResolution(resolutionSelect_->currentText());
-        if (resolution.isEmpty()) { updateStatus("Enter a valid resolution first.", "error"); return; }
-        const auto name = QInputDialog::getText(this, "Save stream profile", "Profile name").trimmed();
-        if (name.isEmpty() || !configControlsEnabled_) return;
-        if (profiles.contains(name) && QMessageBox::question(this, "Replace profile",
-                "Replace the saved settings for this profile?", QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No) != QMessageBox::Yes) return;
-        QVariantMap values;
-        values.insert("resolution", resolution);
-        for (auto *box : choices) values.insert(box->objectName(), box->currentData());
-        for (auto *spin : numbers) values.insert(spin->objectName(), spin->value());
-        for (auto *box : switches) values.insert(box->objectName(), box->isChecked());
-        profiles.insert(name, values);
-        makeUiSettings().setValue("streamProfiles", profiles);
-        updateStatus("Stream profile saved", "ready");
-    });
+    connect(save, &QAction::triggered, this, &MainWindow::saveStreamProfileInteractive);
     if (profiles.isEmpty()) return;
     profilesMenu_->addSeparator();
     for (auto it = profiles.cbegin(); it != profiles.cend(); ++it) {
         const auto values = it.value().toMap();
-        auto *action = profilesMenu_->addAction(QString(it.key()).replace("&", "&&"));
-        connect(action, &QAction::triggered, this, [this, choices, numbers, switches, values] {
-            if (!configControlsEnabled_) return;
-            const auto resolution = canonicalResolution(values.value("resolution").toString());
-            if (resolution.isEmpty()) return;
-            loadingPersistedSettings_ = true;
-            restoreComboByData(resolutionSelect_, resolution);
-            resolutionSelect_->setEditText(resolution);
-            for (auto *box : choices) restoreComboByData(box, values.value(box->objectName()));
-            for (auto *spin : numbers)
-                spin->setValue(values.value(spin->objectName(), spin->value()).toInt());
-            for (auto *box : switches)
-                box->setChecked(values.value(box->objectName(), box->isChecked()).toBool());
-            syncCodecUiState();
-            updateAudioEncodingControls();
-            loadingPersistedSettings_ = false;
-            savePersistedSettings();
-            updateStatus("Stream profile loaded", "ready");
-        });
+        const QString name = it.key();
+        auto *action = profilesMenu_->addAction(QString(name).replace("&", "&&"));
+        connect(action, &QAction::triggered, this, [this, values, name] { applyStreamProfile(values, name); });
     }
     profilesMenu_->addSeparator();
     auto *remove = profilesMenu_->addAction("Delete profile...");
@@ -5187,6 +5277,7 @@ void MainWindow::rebuildProfilesMenu() {
         if (!name.isEmpty() && configControlsEnabled_) {
             profiles.remove(name);
             makeUiSettings().setValue("streamProfiles", profiles);
+            rebuildCustomPresetButtons();
             updateStatus("Stream profile deleted", "ready");
         }
     });

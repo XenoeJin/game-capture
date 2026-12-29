@@ -329,6 +329,12 @@ class MainWindow : public QMainWindow {
     void showComparisonResults();
     void togglePublishing(bool localTest, bool compare = false);
     void rebuildProfilesMenu();
+    // Fork: saved profiles also appear as buttons in the preset row.
+    void saveStreamProfileInteractive();
+    void applyStreamProfile(const QVariantMap &values, const QString &name);
+    void rebuildCustomPresetButtons();
+    QHBoxLayout *customPresetLayout_ = nullptr;
+    QPushButton *savePresetButton_ = nullptr;
     void showLivePanel(bool details);
     QMenu *profilesMenu_ = nullptr;
     QAction *compactAction_ = nullptr;
