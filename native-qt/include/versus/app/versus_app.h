@@ -245,7 +245,8 @@ class VersusApp {
     void setMicrophoneDeviceId(const std::string &deviceId, std::optional<audio::InputMap> map = std::nullopt);
     // Fork: change which device inputs are sent while live. Only has an effect when the
     // stream was started with an input map; the number of sent channels does not change.
-    void setLiveMicrophoneMap(const audio::InputMap &map);
+    // Fork: nullopt switches to Automatic (no map) while live.
+    void setLiveMicrophoneMap(const std::optional<audio::InputMap> &map);
     // Fork: peak of each device input since the last call, before routing, and the number
     // of inputs the device delivers (0 when no input is running).
     static constexpr size_t kInputPeakSlots = 64;
@@ -1007,6 +1008,7 @@ class VersusApp {
     std::mutex previewSinkMutex_;
     std::shared_ptr<const PreviewSink> previewSink_;
     audio::InputMap liveMicrophoneMap_{};
+    std::atomic<bool> liveMicrophoneMapOn_{false};
     std::array<std::atomic<float>, kInputPeakSlots> inputChannelPeaks_{};
     std::atomic<uint32_t> inputChannelCount_{0};
 #if defined(__linux__) || defined(_WIN32)

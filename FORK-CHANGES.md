@@ -124,6 +124,22 @@ have to be re-applied by hand on the original layout. The parts:
 | Wording | "Application window", Computer sound choices, old "microphone as computer sound" value turned off | Mostly taste |
 | Small fixes | Mouse wheel no longer changes a focused number box after a tab switch; greyed routing rows show the normal order; stereo preset turns RED back on | Yes where the original has the same control |
 
+## Later changes (29 Dec 2026)
+
+- **Automatic input routing sends inputs 1 and 2.** With a microphone/input device of more than two
+  inputs, the original averages the odd inputs into left and the even ones into right (six inputs:
+  each side at a third of the level, -9.5 dB, and every input is sent). Automatic now sends inputs
+  1 and 2 at full level; other inputs need Custom. Six-channel mode and Computer sound are unchanged.
+  `versus_app.cpp` (microphone callback), panel text in `main_window.cpp`.
+- **Automatic / Custom can be switched while live** (`setLiveMicrophoneMap` takes an optional map).
+- Bottom-bar mute reacts to accessibility toggles; "Mic muted" is white on red; the Stream tab's
+  audio summary follows the device lists.
+- Tested on the StreamPC with six steady tones at different levels on a six-input cable, reading
+  the encoder input: Automatic -20.0 / -14.0 dBFS (inputs 1/2), Custom 3/4 -10.5 / -8.0, back to
+  Automatic -20.0 / -14.0, all switched live; bar mute through UI Automation silenced the input.
+  Found by the G16 laptop session on build d769c52. Upstream-suitable as a behaviour fix, but it
+  changes what existing users of multi-input devices get, so it needs the author's agreement.
+
 ## Known gaps
 
 - vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.

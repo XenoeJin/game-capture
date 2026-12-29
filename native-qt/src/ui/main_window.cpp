@@ -759,17 +759,11 @@ class InputRoutingPanel final : public QGroupBox {
     void noteSaved(const QString &routes) { routes_ = routes; }
 
     // While live the stream has the device: this panel stops its own monitoring and is
-    // fed levels by the stream. Rows can still be changed; Automatic/Custom cannot,
-    // because that changes how many channels the device hands to the encoder.
+    // fed levels by the stream. Rows and Automatic/Custom can still be changed.
     void setLive(bool live) {
         if (live == live_) return;
         live_ = live;
         if (live) stopMonitoring();
-        const QString locked = live ? QString("Stop the stream to switch between Automatic and Custom.") : QString();
-        automaticRadio_->setEnabled(!live);
-        customRadio_->setEnabled(!live);
-        automaticRadio_->setToolTip(locked);
-        customRadio_->setToolTip(locked);
         for (int i = 0; i < 6; ++i) setLevel(i, 0.0f);
         status_->setText(live ? (customCheck_->isChecked()
                 ? QString("Live: changing a row takes effect straight away.")
@@ -849,15 +843,14 @@ class InputRoutingPanel final : public QGroupBox {
             readings_[i]->setAccessibleName("Input level in decibels for " + rowLabels_[i]->text());
         }
         for (auto *heading : headings_) heading->setVisible(custom || outputs_ == 6);
-        const QString target = outputs_ == 1 ? QString("mono") : QString("stereo");
         note_->setText(custom
             ? QString(customOnly_ ? "ASIO devices always use custom routing. " : "") +
               QString("Each channel sends exactly the device input you pick. None, or an input the device does not have, is silent.")
             : outputs_ == 6
                 ? QString("The device's first six inputs are sent as channels 1 to 6.")
             : knownChannels_ > 2
-                ? QString("All %1 inputs of this device are mixed together into %2. Choose Custom to pick which inputs are sent.")
-                      .arg(knownChannels_).arg(target)
+                ? QString("Inputs 1 and 2 of this device's %1 are sent%2. Choose Custom to send other inputs.")
+                      .arg(knownChannels_).arg(outputs_ == 1 ? ", mixed into mono" : " as left and right")
             : knownChannels_ == 2
                 ? (outputs_ == 1 ? QString("Inputs 1 and 2 are mixed into mono.")
                                  : QString("Input 1 is sent as left and input 2 as right."))
@@ -2573,8 +2566,8 @@ void MainWindow::setupUI() {
         inputRoutingPanel_->noteSaved(routes);
         savePersistedSettings();
         // While live, a changed row is applied to the running stream.
-        if (isLive_ && core_ && !routes.isEmpty())
-            if (const auto map = audio::parseInputMap(routes.toStdString())) core_->setLiveMicrophoneMap(*map);
+        if (isLive_ && core_)
+            core_->setLiveMicrophoneMap(routes.isEmpty() ? std::nullopt : audio::parseInputMap(routes.toStdString()));
     };
     inputRoutingPanel_->onLevel = [this](float rms, float peak) {
         idleMicRms_ = rms;
@@ -3637,9 +3630,12 @@ void MainWindow::setupUI() {
         barMute->setEnabled(microphoneMuteButton_->isEnabled());
         barMute->setText(muted ? "Mic muted" : "Mute mic");
         barMute->setStyleSheet(muted && barMute->isEnabled()
-            ? QString("QPushButton { color: %1; border: 1px solid %1; font-weight: bold; }").arg(COLOR_RED) : QString());
+            ? QString("QPushButton { color: #ffffff; background: %1; border: 1px solid %1; font-weight: bold; }").arg(COLOR_RED) : QString());
     };
-    connect(barMute, &QPushButton::clicked, this, [this] { if (microphoneMuteButton_->isEnabled()) microphoneMuteButton_->click(); });
+    // toggled, not clicked: a screen reader or automation toggles the button without a mouse click.
+    connect(barMute, &QPushButton::toggled, this, [this](bool muted) {
+        if (microphoneMuteButton_->isEnabled() && microphoneMuteButton_->isChecked() != muted) microphoneMuteButton_->click();
+    });
     connect(microphoneMuteButton_, &QPushButton::toggled, barMute, syncBarMute);
     auto *barMuteTimer = new QTimer(this);
     connect(barMuteTimer, &QTimer::timeout, barMute, syncBarMute); // follows enabled/disabled, which has no signal
@@ -3982,6 +3978,10 @@ void MainWindow::setupUI() {
     };
     connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshAudioSummary);
     connect(microphoneDeviceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshAudioSummary);
+    // The device lists are also refilled with their signals blocked, so follow them on a timer too.
+    auto *audioSummaryTimer = new QTimer(this);
+    connect(audioSummaryTimer, &QTimer::timeout, this, refreshAudioSummary);
+    audioSummaryTimer->start(500);
     refreshAudioSummary();
 
     // Bottom bar summary: the settings that will be sent, or measured values while live.

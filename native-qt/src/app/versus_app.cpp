@@ -1518,13 +1518,14 @@ void VersusApp::setPreviewSink(PreviewSink sink) {
     previewSink_ = sink ? std::make_shared<const PreviewSink>(std::move(sink)) : nullptr;
 }
 
-void VersusApp::setLiveMicrophoneMap(const audio::InputMap &map) {
-    {
+void VersusApp::setLiveMicrophoneMap(const std::optional<audio::InputMap> &map) {
+    if (map) {
         std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
-        liveMicrophoneMap_ = map;
+        liveMicrophoneMap_ = *map;
     }
+    liveMicrophoneMapOn_.store(map.has_value(), std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
-    if (microphoneMap_) microphoneMap_ = map; // a reconnect keeps the new choice
+    microphoneMap_ = map; // a reconnect keeps the new choice
 }
 
 uint32_t VersusApp::takeInputChannelPeaks(std::array<float, kInputPeakSlots> &peaks) {
@@ -3267,8 +3268,9 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
             std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
             liveMicrophoneMap_ = *map;
         }
+        liveMicrophoneMapOn_.store(map.has_value(), std::memory_order_relaxed);
         inputChannelCount_.store(0, std::memory_order_relaxed);
-        const auto gatedCallback = [this, callback, map, routedOutputs](audio::StreamChunk &&chunk) {
+        const auto gatedCallback = [this, callback, routedOutputs](audio::StreamChunk &&chunk) {
             // Fork: per-input peaks before routing, for the routing panel's meters while live.
             if (chunk.channels) {
                 const size_t tracked = std::min<size_t>(chunk.channels, kInputPeakSlots);
@@ -3280,8 +3282,9 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                         inputChannelPeaks_[ch].store(peaks[ch], std::memory_order_relaxed);
                 inputChannelCount_.store(chunk.channels, std::memory_order_relaxed);
             }
-            if (map) {
-                // The map can be changed while live; the number of sent channels cannot.
+            if (liveMicrophoneMapOn_.load(std::memory_order_relaxed)) {
+                // The map can be changed or switched off (Automatic) while live;
+                // the number of sent channels cannot.
                 audio::InputMap live;
                 {
                     std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
@@ -3289,6 +3292,11 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                 }
                 if (routedOutputs == 6) audio::routeInputChannels(chunk, live);
                 else audio::routeInputChannels(chunk, live, routedOutputs == 1 ? 1 : 2);
+            } else if (routedOutputs != 6 && chunk.channels > 2) {
+                // Fork: Automatic on a device with more than two inputs sends inputs 1 and 2
+                // at full level. Upstream averaged the odd inputs into left and the even ones
+                // into right, which cut the level (to a third with six inputs) and sent every input.
+                audio::routeInputChannels(chunk, audio::InputMap{1, 2}, 2);
             }
             if (microphoneMuted_.load(std::memory_order_relaxed))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
