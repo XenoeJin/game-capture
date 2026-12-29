@@ -1375,10 +1375,18 @@ FirewallRuleState queryFirewallRuleForCurrentExe() {
         }
         const int separator = line.indexOf(':');
         if (separator >= 0) {
-            state.programPath = line.mid(separator + 1).trimmed();
-            state.programMatchesCurrentExe = normalizedAbsolutePath(state.programPath) == currentExe;
+            // Fork: several rules may share the name, one per place the fork runs from (an
+            // installed copy and a folder copy). Any of them naming this program is enough.
+            const QString program = line.mid(separator + 1).trimmed();
+            if (normalizedAbsolutePath(program) == currentExe) {
+                state.programPath = program;
+                state.programMatchesCurrentExe = true;
+                break;
+            }
+            if (state.programPath.isEmpty()) {
+                state.programPath = program;
+            }
         }
-        break;
     }
 
     return state;
@@ -1659,22 +1667,44 @@ void MainWindow::showFirewallWarningIfNeeded() {
     // Same rule the official installer makes, under the fork's own name. Windows shows its
     // administrator prompt; nothing happens if that is declined.
     const QString rule = "Game Capture Fork WebRTC UDP";
-    const QString command = QString("/c netsh advfirewall firewall delete rule name=\"%1\" & "
+    // Only this program's own rule is replaced, so a rule for another copy of the fork stays.
+    const QString command = QString("/c netsh advfirewall firewall delete rule name=\"%1\" program=\"%2\" & "
                                     "netsh advfirewall firewall add rule name=\"%1\" dir=in action=allow "
                                     "program=\"%2\" protocol=UDP enable=yes profile=any").arg(rule, nativeExe);
     const auto started = reinterpret_cast<INT_PTR>(ShellExecuteW(
         nullptr, L"runas", L"cmd.exe", reinterpret_cast<LPCWSTR>(command.utf16()), nullptr, SW_HIDE));
     if (started <= 32) {
-        updateStatus("Firewall rule not added (administrator rights were declined)", "idle");
+        QMessageBox::warning(this, "Firewall rule not added",
+                             "Windows did not grant administrator rights, so nothing was changed.\n\n"
+                             "This notice will be shown again the next time the program starts. "
+                             "fork-add-firewall-rule.cmd beside the program adds the same rule.");
         return;
     }
-    QTimer::singleShot(4000, this, [this] {
+    // The answer stays on screen until it is read; the status line is overwritten too soon.
+    // The command runs hidden and takes a moment, so look a few times before giving up.
+    auto *attempts = new int(0);
+    auto *poll = new QTimer(this);
+    poll->setInterval(1500);
+    connect(poll, &QTimer::timeout, this, [this, poll, attempts, nativeExe] {
         const FirewallRuleState after = queryFirewallRuleForCurrentExe();
-        updateStatus(after.present && after.programMatchesCurrentExe
-                         ? "Firewall rule added for this program"
-                         : "Firewall rule not found yet; see the scripts beside the program",
-                     "idle");
+        const bool added = after.present && after.programMatchesCurrentExe;
+        if (!added && ++*attempts < 8) {
+            return;
+        }
+        poll->stop();
+        poll->deleteLater();
+        delete attempts;
+        if (added) {
+            QMessageBox::information(this, "Firewall rule added",
+                                     QString("Windows Firewall now allows inbound UDP for:\n%1").arg(nativeExe));
+        } else {
+            QMessageBox::warning(this, "Firewall rule not found",
+                                 QString("The rule did not appear in Windows Firewall for:\n%1\n\n"
+                                         "A policy on this PC may manage firewall rules. "
+                                         "This notice will be shown again the next time the program starts.").arg(nativeExe));
+        }
     });
+    poll->start();
 #endif
 }
 

@@ -17,7 +17,7 @@ if errorlevel 1 (
   powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
   exit /b
 )
-netsh advfirewall firewall delete rule name="%RULE%" >nul 2>&1
+netsh advfirewall firewall delete rule name="%RULE%" program="%EXE%" >nul 2>&1
 netsh advfirewall firewall add rule name="%RULE%" dir=in action=allow program="%EXE%" protocol=UDP enable=yes profile=any
 if errorlevel 1 (
   echo.
