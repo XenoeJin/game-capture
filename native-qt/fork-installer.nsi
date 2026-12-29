@@ -60,9 +60,12 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0. Unofficial fork of Game Capture by S
 
 ; The fork's program has the same file name as the official one, so it is closed by its full
 ; path. "taskkill /IM game-capture.exe" would close the official app as well.
+; Setup is a 32-bit program and cannot read a 64-bit program's path through Get-Process, so the
+; path comes from Win32_Process.
 !macro CloseForkCopy
-    nsExec::ExecToLog `powershell -NoProfile -NonInteractive -Command "Get-Process game-capture -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\game-capture.exe' } | Stop-Process -Force"`
+    nsExec::ExecToLog `powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -eq '$INSTDIR\game-capture.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
     Pop $0
+    Sleep 800
 !macroend
 
 Function .onVerifyInstDir
@@ -171,6 +174,13 @@ SectionEnd
 Section "Uninstall"
     SetShellVarContext all
     !insertmacro CloseForkCopy
+    ; Stop before anything is removed if the program is still locked, rather than leave half
+    ; an install behind.
+    Delete "$INSTDIR\game-capture.exe"
+    IfFileExists "$INSTDIR\game-capture.exe" 0 +4
+    MessageBox MB_ICONSTOP|MB_OK "The fork is still running and could not be closed. Close it and run the uninstaller again. Nothing was removed." /SD IDOK
+    SetErrorLevel 2
+    Abort
     Call un.RemoveFirewallRules
 
     ; Only what setup put there. Settings and logs under the user's profile are kept.
