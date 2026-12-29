@@ -200,6 +200,8 @@ class MainWindow : public QMainWindow {
     QLabel *ffmpegStatusLabel_ = nullptr;
     QComboBox *audioSourceSelect_ = nullptr;
     QSpinBox *audioBitrateSpin_ = nullptr;
+    QComboBox *audioBitratePreset_ = nullptr; // Fork: common Opus bitrates; "Custom" shows the number box
+    QWidget *audioBitrateRow_ = nullptr;
     QCheckBox *audioEncodingToggle_ = nullptr;
     QWidget *audioEncodingPanel_ = nullptr;
     QComboBox *audioCodecSelect_ = nullptr;

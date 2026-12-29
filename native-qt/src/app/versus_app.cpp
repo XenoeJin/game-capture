@@ -3270,7 +3270,10 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         }
         liveMicrophoneMapOn_.store(map.has_value(), std::memory_order_relaxed);
         inputChannelCount_.store(0, std::memory_order_relaxed);
-        const auto gatedCallback = [this, callback, routedOutputs](audio::StreamChunk &&chunk) {
+        // Fork: the routing used for the previous block, so a change can be faded in.
+        struct RouteState { bool have = false, on = false; audio::InputMap map{}; };
+        const auto routeState = std::make_shared<RouteState>();
+        const auto gatedCallback = [this, callback, routedOutputs, routeState](audio::StreamChunk &&chunk) {
             // Fork: per-input peaks before routing, for the routing panel's meters while live.
             if (chunk.channels) {
                 const size_t tracked = std::min<size_t>(chunk.channels, kInputPeakSlots);
@@ -3282,22 +3285,50 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                         inputChannelPeaks_[ch].store(peaks[ch], std::memory_order_relaxed);
                 inputChannelCount_.store(chunk.channels, std::memory_order_relaxed);
             }
-            if (liveMicrophoneMapOn_.load(std::memory_order_relaxed)) {
-                // The map can be changed or switched off (Automatic) while live;
-                // the number of sent channels cannot.
-                audio::InputMap live;
-                {
-                    std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
-                    live = liveMicrophoneMap_;
-                }
-                if (routedOutputs == 6) audio::routeInputChannels(chunk, live);
-                else audio::routeInputChannels(chunk, live, routedOutputs == 1 ? 1 : 2);
-            } else if (routedOutputs != 6 && chunk.channels > 2) {
-                // Fork: Automatic on a device with more than two inputs sends inputs 1 and 2
-                // at full level. Upstream averaged the odd inputs into left and the even ones
-                // into right, which cut the level (to a third with six inputs) and sent every input.
-                audio::routeInputChannels(chunk, audio::InputMap{1, 2}, 2);
+            // The map can be changed or switched off (Automatic) while live; the number of
+            // sent channels cannot.
+            const bool mapOn = liveMicrophoneMapOn_.load(std::memory_order_relaxed);
+            audio::InputMap live{};
+            if (mapOn) {
+                std::lock_guard<std::mutex> lock(liveMicrophoneMapMutex_);
+                live = liveMicrophoneMap_;
             }
+            const auto applyRouting = [routedOutputs](audio::StreamChunk &target, bool on, const audio::InputMap &map) {
+                if (on) {
+                    if (routedOutputs == 6) audio::routeInputChannels(target, map);
+                    else audio::routeInputChannels(target, map, routedOutputs == 1 ? 1 : 2);
+                } else if (routedOutputs != 6 && target.channels > 2) {
+                    // Fork: Automatic on a device with more than two inputs sends inputs 1 and 2
+                    // at full level. Upstream averaged the odd inputs into left and the even ones
+                    // into right, which cut the level (to a third with six inputs) and sent every input.
+                    audio::routeInputChannels(target, audio::InputMap{1, 2}, 2);
+                }
+            };
+            const bool routingChanged = routeState->have &&
+                (routeState->on != mapOn || (mapOn && routeState->map != live));
+            if (routingChanged) {
+                // Fade from the old routing to the new one across this block (about 10 ms),
+                // so a change of input is not a hard cut that can click.
+                audio::StreamChunk previous = chunk;
+                applyRouting(previous, routeState->on, routeState->map);
+                applyRouting(chunk, mapOn, live);
+                if (chunk.channels && previous.channels == chunk.channels &&
+                    previous.samples.size() == chunk.samples.size()) {
+                    const size_t frames = chunk.samples.size() / chunk.channels;
+                    for (size_t frame = 0; frame < frames; ++frame) {
+                        const float mix = static_cast<float>(frame + 1) / static_cast<float>(frames);
+                        for (size_t ch = 0; ch < chunk.channels; ++ch) {
+                            const size_t i = frame * chunk.channels + ch;
+                            chunk.samples[i] = previous.samples[i] * (1.0f - mix) + chunk.samples[i] * mix;
+                        }
+                    }
+                }
+            } else {
+                applyRouting(chunk, mapOn, live);
+            }
+            routeState->have = true;
+            routeState->on = mapOn;
+            routeState->map = live;
             if (microphoneMuted_.load(std::memory_order_relaxed))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
             callback(std::move(chunk));

@@ -647,8 +647,17 @@ void TestMainWindow::testStreamingDefaultsAndSavedChoices() {
     QCOMPARE(fps->currentData().toInt(), versus::defaults::VideoFps);
     QCOMPARE(bitrate->currentData().toInt(), 4000);
     QCOMPARE(encoder->currentData().toString(), QString("auto"));
-    QCOMPARE(audio->value(), 128);
+    QCOMPARE(audio->value(), 160);  // Fork: Opus stereo default.
     QCOMPARE(aac->value(), 128);
+    // Fork: the list of common sound bitrates follows the number box and drives it.
+    auto *audioPreset = window_->findChild<QComboBox *>("audioBitratePreset");
+    QVERIFY(audioPreset != nullptr);
+    QCOMPARE(audioPreset->currentData().toInt(), 160);
+    audio->setValue(300);
+    QCOMPARE(audioPreset->currentData().toInt(), 0);  // Custom
+    audioPreset->setCurrentIndex(audioPreset->findData(256));
+    QCOMPARE(audio->value(), 256);
+    audio->setValue(160);
     // GUI construction and CLI/core construction share the same policy.
     const auto ui = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
         *window_, 1280, 720, 0, 0);
@@ -681,6 +690,7 @@ void TestMainWindow::testBitrateOptions() {
 
     QComboBox *bitrateCombo = nullptr;
     for (auto *combo : comboBoxes) {
+        if (combo->objectName() == "audioBitratePreset") continue;  // Fork: the sound bitrate list also says kbps.
         for (int i = 0; i < combo->count(); i++) {
             if (combo->itemText(i).contains("kbps")) {
                 bitrateCombo = combo;
@@ -1088,7 +1098,7 @@ void TestMainWindow::testAudioEncodingPersistenceAndReset() {
     QVERIFY(codec && red && toggle);
     QVERIFY(toggle->isChecked());  // Fork: the audio encoding settings are always shown.
     QVERIFY(bitrate && channels);
-    QCOMPARE(bitrate->value(), 128);
+    QCOMPARE(bitrate->value(), 160);  // Fork: Opus stereo default.
     QCOMPARE(channels->currentData().toInt(), 2);
     QVERIFY(red->isChecked());
     bitrate->setValue(320);
@@ -1113,7 +1123,7 @@ void TestMainWindow::testAudioEncodingPersistenceAndReset() {
     versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
     QVERIFY(bitrate->isEnabled() && channels->isEnabled());
     QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
-    QCOMPARE(bitrate->value(), 128);
+    QCOMPARE(bitrate->value(), 160);  // Fork: Opus stereo default.
     QCOMPARE(channels->currentData().toInt(), 2);
     QCOMPARE(codec->currentData().toString(), QString("opus"));
     QVERIFY(red->isChecked());
@@ -2452,6 +2462,7 @@ void TestMainWindow::testCustomBitrateControl() {
     auto comboBoxes = window_->findChildren<QComboBox*>();
     QComboBox *bitrateCombo = nullptr;
     for (auto *combo : comboBoxes) {
+        if (combo->objectName() == "audioBitratePreset") continue;  // Fork: the sound bitrate list has Custom too.
         if (combo->findText("Custom", Qt::MatchContains) >= 0) {
             bitrateCombo = combo;
             break;

@@ -36,6 +36,7 @@
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
+#include <QHash>
 #include <QCursor>
 #include <QElapsedTimer>
 #include <mutex>
@@ -101,6 +102,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <tlhelp32.h>
+#include <shellapi.h>
 #endif
 
 namespace versus::ui {
@@ -122,6 +124,10 @@ static const QString COLOR_YELLOW = "#f0b84d";
 static const QString APP_WINDOW_TITLE = "Game Capture Fork (unofficial build)";
 static const QString APP_BRAND = "Game Capture";
 static const QString APP_TRAY_IDLE = "Game Capture - Idle";
+// Fork: Opus default for stereo. Measured on the real chain (RESULTS.md): the lowest common
+// bitrate at which the received sound could not be told from the original.
+static constexpr int kForkOpusStereoKbps = 160;
+static constexpr int kForkOpusSixChannelKbps = 510;
 static const QString APP_TRAY_LIVE = "Game Capture - LIVE";
 static const QString APP_VERSION_TEXT = QStringLiteral(APP_VERSION);
 static const QString APP_SETTINGS_ORG = "VDO.Ninja";
@@ -710,9 +716,19 @@ class InputRoutingPanel final : public QGroupBox {
                 customRadio_->setChecked(custom);
                 automaticRadio_->setChecked(!custom);
             }
-            // Automatic means the normal order is sent, so the rows show that, not an earlier choice.
-            if (!custom && !loading_)
-                for (int i = 0; i < 6; ++i) populate(inputs_[i], i + 1);
+            // Automatic means the normal order is sent, so the rows show that. The Custom choice
+            // is kept for this device and comes back when Custom is chosen again.
+            if (!loading_) {
+                if (!custom) {
+                    QList<int> rows;
+                    for (int i = 0; i < 6; ++i) rows << inputs_[i]->currentData().toInt();
+                    lastCustomRows_.insert(deviceId_, rows);
+                    for (int i = 0; i < 6; ++i) populate(inputs_[i], i + 1);
+                } else if (lastCustomRows_.contains(deviceId_)) {
+                    const QList<int> rows = lastCustomRows_.value(deviceId_);
+                    for (int i = 0; i < 6 && i < rows.size(); ++i) populate(inputs_[i], rows[i]);
+                }
+            }
             updateRows();
             if (!loading_ && onChanged) onChanged();
         });
@@ -986,6 +1002,7 @@ class InputRoutingPanel final : public QGroupBox {
     QRadioButton *customRadio_ = nullptr;
     std::array<QLabel *, 3> headings_{};
     std::array<QLabel *, 6> readings_{};
+    QHash<QString, QList<int>> lastCustomRows_; // per device, kept while the app runs
     bool customOnly_ = false; // ASIO: the first inputs are rarely the ones wanted, so there is no Automatic
     bool live_ = false;
     QPushButton *monitorButton_ = nullptr;
@@ -1334,7 +1351,7 @@ FirewallRuleState queryFirewallRuleForCurrentExe() {
             "firewall",
             "show",
             "rule",
-            "name=Game Capture WebRTC UDP",
+            "name=Game Capture Fork WebRTC UDP", // Fork: its own rule, never the official app's
             "verbose"
         });
     if (!netsh.waitForFinished(2500)) {
@@ -1609,22 +1626,55 @@ void MainWindow::showFirewallWarningIfNeeded() {
     const bool installedPath = currentExecutableLooksInstalled(currentExe);
     const QString issue = firewall.present
         ? QString("The existing Windows Firewall rule points to:\n%1").arg(firewall.programPath)
-        : QString("Windows Firewall does not have the Game Capture WebRTC UDP rule.");
-    const QString guidance = installedPath
-        ? "Re-run the Game Capture setup installer or add an inbound UDP allow rule for this executable."
-        : "Portable and ZIP copies cannot add this rule automatically. Use the Game Capture setup installer or add an inbound UDP allow rule for this executable.";
+        : QString("Windows Firewall does not have the \"Game Capture Fork WebRTC UDP\" rule.");
+    // Fork: the official installer's rule names the installed program, never this one, so
+    // running that installer would not help. Say what does.
+    const QString nativeExe = QDir::toNativeSeparators(QFileInfo(currentExe).absoluteFilePath());
+    const QString guidance = QString("This is the fork, which runs from its own folder and uses its own firewall rule. "
+        "The official app's rule does not cover it and is not touched.\n\n"
+        "\"Add the rule\" asks Windows for administrator rights and allows inbound UDP for:\n%1").arg(nativeExe);
+    Q_UNUSED(installedPath);
 
     spdlog::warn("[UI] Windows Firewall rule is missing or does not match current executable: exe='{}' rulePresent={} ruleProgram='{}'",
                  currentExe.toStdString(),
                  firewall.present,
                  firewall.programPath.toStdString());
 
-    settings.setValue("network/firewallWarningDismissedForPath", currentExe);
-    QMessageBox::warning(
-        this,
-        "Windows Firewall May Block Direct Connections",
-        QString("%1\n\n%2\n\nWithout this rule, WebRTC may fall back to relay servers or fail to connect directly.")
-            .arg(issue, guidance));
+    QMessageBox box(this);
+    box.setObjectName("firewallPrompt");
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle("Windows Firewall May Block Direct Connections");
+    box.setText(QString("%1\n\n%2\n\nWithout this rule, viewers may connect through relay servers or fail to connect directly.")
+                    .arg(issue, guidance));
+    auto *addButton = box.addButton("Add the rule", QMessageBox::AcceptRole);
+    auto *laterButton = box.addButton("Not now", QMessageBox::RejectRole);
+    box.setDefaultButton(laterButton);
+    box.setEscapeButton(laterButton);
+    box.exec();
+    if (box.clickedButton() != addButton) {
+        // Asked once per program location; the scripts beside the program can add it later.
+        settings.setValue("network/firewallWarningDismissedForPath", currentExe);
+        return;
+    }
+    // Same rule the official installer makes, under the fork's own name. Windows shows its
+    // administrator prompt; nothing happens if that is declined.
+    const QString rule = "Game Capture Fork WebRTC UDP";
+    const QString command = QString("/c netsh advfirewall firewall delete rule name=\"%1\" & "
+                                    "netsh advfirewall firewall add rule name=\"%1\" dir=in action=allow "
+                                    "program=\"%2\" protocol=UDP enable=yes profile=any").arg(rule, nativeExe);
+    const auto started = reinterpret_cast<INT_PTR>(ShellExecuteW(
+        nullptr, L"runas", L"cmd.exe", reinterpret_cast<LPCWSTR>(command.utf16()), nullptr, SW_HIDE));
+    if (started <= 32) {
+        updateStatus("Firewall rule not added (administrator rights were declined)", "idle");
+        return;
+    }
+    QTimer::singleShot(4000, this, [this] {
+        const FirewallRuleState after = queryFirewallRuleForCurrentExe();
+        updateStatus(after.present && after.programMatchesCurrentExe
+                         ? "Firewall rule added for this program"
+                         : "Firewall rule not found yet; see the scripts beside the program",
+                     "idle");
+    });
 #endif
 }
 
@@ -1793,8 +1843,8 @@ void MainWindow::loadPersistedSettings() {
     }
     if (audioBitrateSpin_) {
         bool valid = false;
-        const int bitrate = settings.value("audio/bitrateKbps", versus::defaults::AudioBitrateKbps).toInt(&valid);
-        audioBitrateSpin_->setValue(valid && bitrate >= 6 && bitrate <= 510 ? bitrate : versus::defaults::AudioBitrateKbps);
+        const int bitrate = settings.value("audio/bitrateKbps", kForkOpusStereoKbps).toInt(&valid);
+        audioBitrateSpin_->setValue(valid && bitrate >= 6 && bitrate <= 510 ? bitrate : kForkOpusStereoKbps);
     }
     inputRoutes_ = settings.value("audio/inputRoutes").toMap();
     restoreComboByData(audioChannelsSelect_, settings.value("audio/channels", 2));
@@ -3322,13 +3372,41 @@ void MainWindow::setupUI() {
     audioBitrateSpin_ = new QSpinBox(this);
     audioBitrateSpin_->setObjectName("audioBitrateSpin");
     audioBitrateSpin_->setRange(6, 510);
-    audioBitrateSpin_->setValue(versus::defaults::AudioBitrateKbps);
+    audioBitrateSpin_->setValue(kForkOpusStereoKbps);
     audioBitrateSpin_->setSuffix(" kbps");
     audioBitrateSpin_->setToolTip(
         "Total Opus bitrate for all channels, excluding network overhead. Lower values save bandwidth; "
         "higher values preserve more detail. Applies to all viewers on the next stream.");
     installSpinWheelGuard(audioBitrateSpin_);
-    audioEncodingForm->addRow("Opus bitrate", audioBitrateSpin_);
+    // Fork: a list of commonly used bitrates; "Custom" shows the number box for any other value.
+    audioBitratePreset_ = new QComboBox(this);
+    audioBitratePreset_->setObjectName("audioBitratePreset");
+    audioBitratePreset_->setAccessibleName("Opus bitrate");
+    for (int kbps : {64, 96, 128, 160, 192, 256, 320, 510}) audioBitratePreset_->addItem(QString("%1 kbps").arg(kbps), kbps);
+    audioBitratePreset_->addItem("Custom", 0);
+    audioBitratePreset_->setToolTip(audioBitrateSpin_->toolTip());
+    installComboWheelGuard(audioBitratePreset_);
+    audioBitrateSpin_->setAccessibleName("Custom Opus bitrate");
+    audioBitrateRow_ = new QWidget(this);
+    auto *audioBitrateLayout = new QHBoxLayout(audioBitrateRow_);
+    audioBitrateLayout->setContentsMargins(0, 0, 0, 0);
+    audioBitrateLayout->addWidget(audioBitratePreset_);
+    audioBitrateLayout->addWidget(audioBitrateSpin_);
+    audioBitrateLayout->addStretch(1);
+    audioEncodingForm->addRow("Opus bitrate", audioBitrateRow_);
+    auto syncAudioBitratePreset = [this] {
+        const QSignalBlocker block(audioBitratePreset_);
+        const int index = audioBitratePreset_->findData(audioBitrateSpin_->value());
+        audioBitratePreset_->setCurrentIndex(index >= 0 ? index : audioBitratePreset_->findData(0));
+        audioBitrateSpin_->setVisible(index < 0);
+    };
+    connect(audioBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, syncAudioBitratePreset);
+    connect(audioBitratePreset_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        const int kbps = audioBitratePreset_->currentData().toInt();
+        if (kbps > 0) audioBitrateSpin_->setValue(kbps);
+        audioBitrateSpin_->setVisible(kbps <= 0);
+    });
+    syncAudioBitratePreset();
     aacBitrateSpin_ = new QSpinBox(this);
     aacBitrateSpin_->setObjectName("aacBitrateSpin");
     aacBitrateSpin_->setRange(32, 320); aacBitrateSpin_->setValue(versus::defaults::AudioBitrateKbps); aacBitrateSpin_->setSuffix(" kbps");
@@ -3347,6 +3425,10 @@ void MainWindow::setupUI() {
         "Compatible viewers receive six channels; other viewers receive a stereo mix. Changes apply on the next stream.");
     installComboWheelGuard(audioChannelsSelect_);
     audioEncodingForm->addRow("Channels", audioChannelsSelect_);
+    // Fork: choosing six channels sets the bitrate they need; going back leaves the bitrate alone.
+    connect(audioChannelsSelect_, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        if (audioChannelsSelect_->currentData().toInt() == 6) audioBitrateSpin_->setValue(kForkOpusSixChannelKbps);
+    });
     audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
     audioRedCheck_->setObjectName("audioRedCheck");
     audioRedCheck_->setToolTip("Repeats the previous Opus packet when it fits. Roughly doubles audio bandwidth. "
@@ -3384,6 +3466,7 @@ void MainWindow::setupUI() {
     primaryAudioGainSpin_->setRange(0, 200);
     primaryAudioGainSpin_->setValue(100);
     primaryAudioGainSpin_->setSuffix("%");
+    primaryAudioGainSpin_->setAccessibleName("Computer sound volume");
     primaryAudioGainSpin_->setToolTip("Applies gain to the selected game/app audio before mixing.");
     installSpinWheelGuard(primaryAudioGainSpin_);
 
@@ -3392,6 +3475,7 @@ void MainWindow::setupUI() {
     microphoneAudioGainSpin_->setRange(0, 200);
     microphoneAudioGainSpin_->setValue(100);
     microphoneAudioGainSpin_->setSuffix("%");
+    microphoneAudioGainSpin_->setAccessibleName("Microphone / input volume");
     microphoneAudioGainSpin_->setToolTip("Applies gain to the added microphone/input before mixing.");
     installSpinWheelGuard(microphoneAudioGainSpin_);
 
@@ -3629,6 +3713,7 @@ void MainWindow::setupUI() {
         barMute->setChecked(muted);
         barMute->setEnabled(microphoneMuteButton_->isEnabled());
         barMute->setText(muted ? "Mic muted" : "Mute mic");
+        barMute->setAccessibleName(muted ? "Unmute microphone (bottom bar)" : "Mute microphone (bottom bar)");
         barMute->setStyleSheet(muted && barMute->isEnabled()
             ? QString("QPushButton { color: #ffffff; background: %1; border: 1px solid %1; font-weight: bold; }").arg(COLOR_RED) : QString());
     };
@@ -4080,7 +4165,8 @@ void MainWindow::setupUI() {
             updateGoLiveButton();
         });
     };
-    addPreset("Bridge 1080p60 stereo", "presetBridgeStereo", 2, 256);
+    // 192 with RED measured the same as 160 without it; RED halves the packet length, which costs quality (RESULTS.md).
+    addPreset("Bridge 1080p60 stereo", "presetBridgeStereo", 2, 192);
     addPreset("Bridge 1080p60 six channels", "presetBridgeSixChannel", 6, 510);
     auto *presetHint = new QLabel("Fills in the video, audio and connection settings. Change anything afterwards on the tabs.", this);
     presetHint->setStyleSheet(helpStyle);
@@ -6832,22 +6918,23 @@ void MainWindow::updateAudioEncodingControls() {
     const bool pcm = vdo && audioCodecSelect_->currentData().toString() == "pcm";
     setFormRowVisible(audioEncodingForm_, audioCodecSelect_, vdo);
     setFormRowVisible(audioEncodingForm_, audioRedCheck_, vdo);
-    setFormRowVisible(audioEncodingForm_, audioBitrateSpin_, !aac);
+    setFormRowVisible(audioEncodingForm_, audioBitrateRow_, !aac);
     setFormRowVisible(audioEncodingForm_, aacBitrateSpin_, aac);
     const bool enabled = audioCodecSelect_->isEnabled();
     audioBitrateSpin_->setEnabled(enabled && !pcm);
+    audioBitratePreset_->setEnabled(enabled && !pcm);
     audioRedCheck_->setEnabled(enabled && !pcm && !multichannel);
     const bool mono = audioChannelsSelect_->currentData().toInt() == 1;
     audioEncodingNote_->setText(multichannel
         ? QString(aac ? "Six-channel AAC. Check that your destination accepts six channels."
-                      : "Six-channel Opus with stereo fallback. Try 384 kbps for music. PCM and RED are unavailable in this mode.")
+                      : "Six-channel Opus with stereo fallback. Use 510 kbps for music. PCM and RED are unavailable in this mode.")
         : aac ? QString("48 kHz AAC. Default: 128 kbps stereo. Changes apply on the next stream.") : pcm
         ? (mono ? "16-bit PCM: 48 kHz mono, 768 kbps before network overhead. "
                 : "16-bit PCM: 32 kHz stereo, 1,024 kbps before network overhead. ") +
             QString("Use the generated viewer link in Chrome. Other viewers may use Opus instead. RED is available with Opus.")
         : (audioBitrateSpin_->value() < 32
             ? QString("Very low bitrates reduce fidelity and may collapse stereo. Use mono or increase the bitrate. Changes apply on the next stream.")
-            : QString("Default: 128 kbps stereo. Changes apply on the next stream.")));
+            : QString("Default: 160 kbps stereo. Changes apply on the next stream.")));
 }
 
 void MainWindow::syncRoomModeLqUiState() {
@@ -7533,6 +7620,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     }
     if (audioBitrateSpin_) {
         audioBitrateSpin_->setEnabled(enabled);
+        if (audioBitratePreset_) audioBitratePreset_->setEnabled(enabled);
     }
     if (audioChannelsSelect_) {
         audioChannelsSelect_->setEnabled(enabled);
@@ -8021,6 +8109,13 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         auto *quitButton = box.addButton(busy ? "Stop and quit" : "Quit", QMessageBox::DestructiveRole);
         QAbstractButton *trayButton = trayPossible ? box.addButton("Keep running in tray", QMessageBox::ActionRole) : nullptr;
         auto *cancelButton = box.addButton(QMessageBox::Cancel);
+        // Same size for every button, whatever its label.
+        int buttonWidth = 0, buttonHeight = 0;
+        for (auto *button : box.buttons()) {
+            buttonWidth = std::max(buttonWidth, button->sizeHint().width());
+            buttonHeight = std::max(buttonHeight, button->sizeHint().height());
+        }
+        for (auto *button : box.buttons()) button->setFixedSize(buttonWidth, buttonHeight);
         box.setDefaultButton(cancelButton);
         box.setEscapeButton(cancelButton);
         box.exec();

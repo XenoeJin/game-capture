@@ -140,6 +140,20 @@ have to be re-applied by hand on the original layout. The parts:
   Found by the G16 laptop session on build d769c52. Upstream-suitable as a behaviour fix, but it
   changes what existing users of multi-input devices get, so it needs the author's agreement.
 
+- **Sound bitrate list and defaults.** The Opus bitrate is a list of common values (64 to 510 kbps)
+  with "Custom" for anything else. Stereo defaults to 160 kbps, the lowest common bitrate at which
+  the received sound could not be told from the original on the real chain. Choosing six channels
+  sets 510. The stereo preset, which turns RED on, uses 192: RED halves the packet length to 5 ms,
+  and 160 with RED measured lower than 160 without it. Figures in `RESULTS.md` (folder above).
+- **Routing changes fade over one block** (about 10 ms) instead of cutting, and Custom rows are
+  remembered per device when Automatic is chosen in between.
+- **Firewall.** The fork checks for its own rule, "Game Capture Fork WebRTC UDP", never the official
+  app's. The start-up notice offers "Add the rule" (Windows asks for administrator rights) or
+  "Not now", and `tools/fork-add-firewall-rule.cmd` / `fork-remove-firewall-rule.cmd` do the same
+  from beside the program. Not run on the StreamPC: the notice was only answered "Not now".
+- Exit prompt buttons are one size; the two volume boxes have spoken names; the bar mute button
+  says "Unmute" when muted.
+
 ## Known gaps
 
 - vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.
