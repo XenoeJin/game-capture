@@ -143,7 +143,7 @@ have to be re-applied by hand on the original layout. The parts:
 - **Sound bitrate list and defaults.** The Opus bitrate is a list of common values (64 to 510 kbps)
   with "Custom" for anything else. Stereo defaults to 160 kbps, the lowest common bitrate at which
   the received sound could not be told from the original on the real chain. Choosing six channels
-  sets 510. The stereo preset, which turns RED on, uses 192: RED halves the packet length to 5 ms,
+  sets 510. The stereo preset, which turns RED on, used 192 until `71e4e68` and uses 160 since (Jin's choice): RED halves the packet length to 5 ms,
   and 160 with RED measured lower than 160 without it. Figures in `RESULTS.md` (folder above).
 - **Routing changes fade over one block** (about 10 ms) instead of cutting, and Custom rows are
   remembered per device when Automatic is chosen in between.
