@@ -161,7 +161,8 @@ have to be re-applied by hand on the original layout. The parts:
   uninstall key `GameCaptureFork`, shortcuts "Game Capture Fork". It closes the fork by full
   path (the official script uses `taskkill /IM game-capture.exe`, which would close both apps),
   refuses the official app's folder, and carries the Visual C++ runtime. Built by
-  `C:\game-capture-fork\fork-installer.ps1`; needs NSIS. Never run so far.
+  `C:\game-capture-fork\fork-installer.ps1`; needs NSIS. Silent install and uninstall tested
+  (see RESULTS.md); `4b8d598` fixes closing the running fork from the 32-bit setup.
 - Firewall: several rules may share the name "Game Capture Fork WebRTC UDP", one per program
   location. The app accepts any rule naming its own program; the app, the scripts and the
   installer add or delete only the rule for their own program.
