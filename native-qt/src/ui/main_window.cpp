@@ -7434,8 +7434,16 @@ void MainWindow::resetOperatorHealthUi() {
 
 void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &health) {
     const QString iceMode = QString::fromStdString(health.iceMode.empty() ? std::string("-") : health.iceMode);
-    const QString candidatePath = QString::fromStdString(
-        health.candidatePath.empty() ? std::string("-") : health.candidatePath);
+    // Fork: plain words for the route. The diagnostics keep the technical names (HOST, STUN,
+    // TURN/RELAY); "STUN" read as if a server carried the stream, which it does not.
+    const QString rawPath = QString::fromStdString(health.candidatePath);
+    const QString candidatePath =
+        rawPath == "HOST" ? QStringLiteral("Direct (same network)")
+        : rawPath == "STUN" ? QStringLiteral("Direct")
+        : rawPath.contains("RELAY", Qt::CaseInsensitive) ? QStringLiteral("Relay server (not direct)")
+        : rawPath == "UNKNOWN" ? QStringLiteral("Checking...")
+        : rawPath == "No peers" ? QStringLiteral("No viewers")
+        : rawPath.isEmpty() ? QStringLiteral("-") : rawPath;
 
     if (connectionHealthLabel_) {
         connectionHealthLabel_->setText(QString("Viewers connected:  %1   (%2 full quality, %3 low quality)\n"

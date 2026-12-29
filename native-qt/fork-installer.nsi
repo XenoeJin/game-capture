@@ -53,6 +53,7 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0. Unofficial fork of Game Capture by S
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "This removes the fork from the folder below. If the fork is running it will be closed, which ends any stream it is sending. Your fork settings are kept, and the official Game Capture is not touched."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
