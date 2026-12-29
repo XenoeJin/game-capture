@@ -69,10 +69,9 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0. Unofficial fork of Game Capture by S
 !macroend
 
 Function .onVerifyInstDir
-    ; Refuse the official app's folder: installing there would overwrite it.
-    IfFileExists "$INSTDIR\uninstall.exe" 0 ok
-    ReadRegStr $1 HKLM "Software\GameCapture" "InstallDir"
-    StrCmp $1 "$INSTDIR" 0 ok
+    ; Greys out Install for a folder holding a Game Capture that is not the fork.
+    IfFileExists "$INSTDIR\game-capture.exe" 0 ok
+    IfFileExists "$INSTDIR\fork-add-firewall-rule.cmd" ok 0
     Abort
 ok:
 FunctionEnd
@@ -111,6 +110,15 @@ FunctionEnd
 
 Section "Install"
     SetShellVarContext all
+    ; Refuse a folder that holds a Game Capture that is not the fork (the official app, or any
+    ; other copy): every fork install carries fork-add-firewall-rule.cmd, no other copy does.
+    ; Checked here as well as on the folder page, because a silent install shows no pages.
+    IfFileExists "$INSTDIR\game-capture.exe" 0 folder_ok
+    IfFileExists "$INSTDIR\fork-add-firewall-rule.cmd" folder_ok 0
+    MessageBox MB_ICONSTOP|MB_OK "This folder holds another copy of Game Capture:$\r$\n$INSTDIR$\r$\n$\r$\nThe fork was not installed. Choose a different folder." /SD IDOK
+    SetErrorLevel 3
+    Abort
+folder_ok:
     !insertmacro CloseForkCopy
     Call RemoveExistingInstall
     !insertmacro CloseForkCopy

@@ -4195,8 +4195,8 @@ void MainWindow::setupUI() {
             updateGoLiveButton();
         });
     };
-    // 192 with RED measured the same as 160 without it; RED halves the packet length, which costs quality (RESULTS.md).
-    addPreset("Bridge 1080p60 stereo", "presetBridgeStereo", 2, 192);
+    // Jin's choice: 160 kbps. With RED on (5 ms packets) it measured 4.68 against 4.71 at 192 (RESULTS.md).
+    addPreset("Bridge 1080p60 stereo", "presetBridgeStereo", 2, 160);
     addPreset("Bridge 1080p60 six channels", "presetBridgeSixChannel", 6, 510);
     auto *presetHint = new QLabel("Fills in the video, audio and connection settings. Change anything afterwards on the tabs.", this);
     presetHint->setStyleSheet(helpStyle);
