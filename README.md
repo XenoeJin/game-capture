@@ -6,6 +6,10 @@ Game Capture is a free, open-source Windows app that sends a game, an app window
 
 **Windows only.** The macOS and Linux versions of the original have not been built or tried from this fork.
 
+![The fork's Stream tab: presets, source list, live preview, destination and the bottom bar with level meter, mute and Go live](docs/fork-screenshot.png)
+
+*The Stream tab, receiving colour bars from OBS over Spout2.*
+
 ## What this fork changes
 
 - **Tabbed layout** (Stream, Video, Audio, Network, Statistics) with a fixed bottom bar for status, level meter, mute and Go Live.
