@@ -7530,7 +7530,7 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
     const QString rawPath = QString::fromStdString(health.candidatePath);
     const QString candidatePath =
         rawPath == "HOST" ? QStringLiteral("Direct (same network)")
-        : rawPath == "STUN" ? QStringLiteral("Direct")
+        : rawPath == "STUN" ? (health.candidateLocal ? QStringLiteral("Direct (same network)") : QStringLiteral("Direct"))
         : rawPath.contains("RELAY", Qt::CaseInsensitive) ? QStringLiteral("Relay server (not direct)")
         : rawPath == "UNKNOWN" ? QStringLiteral("Checking...")
         : rawPath == "No peers" ? QStringLiteral("No viewers")

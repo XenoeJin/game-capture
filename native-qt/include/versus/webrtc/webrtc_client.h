@@ -114,6 +114,9 @@ enum class SelectedIcePath {
 };
 
 const char *selectedIcePathName(SelectedIcePath path);
+// Fork: true for an address that cannot be on the public internet (loopback, private,
+// link-local). Used only for the route wording.
+bool isLocalNetworkAddress(const std::string &address);
 
 struct ReceiverFeedbackStatus {
     int64_t ageMs = -1;
@@ -188,6 +191,9 @@ class WebRtcClient {
     bool hasConfiguredVideoTrack() const;
     bool hasConfiguredAudioTrack() const;
     SelectedIcePath selectedIcePath() const;
+    // Fork: the selected pair is not relayed and the viewer's address is a local one. A browser
+    // hides its host address, so a same-network viewer is often learnt as peer-reflexive.
+    bool selectedRemoteIsLocal() const;
     ReceiverFeedbackStatus receiverFeedback() const;
     VideoTransportStats videoTransportStats() const;
 

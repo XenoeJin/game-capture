@@ -919,6 +919,7 @@ class TestWebRtcClient : public QObject {
 
   private slots:
     void testVideoSendFailureClassification();
+    void testLocalNetworkAddress();  // Fork
     void testVideoSendAcrossRemoteClose_data();
     void testVideoSendAcrossRemoteClose();
     void testTurnModesInitializeWithoutRegistryBinding();
@@ -1121,6 +1122,19 @@ class BoundedTask {
 };
 
 }  // namespace
+
+// Fork: the route wording treats loopback, private and link-local viewer addresses as "same network".
+void TestWebRtcClient::testLocalNetworkAddress() {
+    using versus::webrtc::isLocalNetworkAddress;
+    for (const char *a : {"127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.0.10", "169.254.7.7",
+                          "::1", "fe80::1%12", "FD12:3456::1", "::ffff:192.168.1.5"}) {
+        QVERIFY2(isLocalNetworkAddress(a), a);
+    }
+    for (const char *a : {"8.8.8.8", "172.32.0.1", "172.15.0.1", "192.169.0.1", "100.64.0.1", "2001:db8::1",
+                          "::ffff:8.8.8.8", "", "example.local", "192.168.1", "192.168.1.5x"}) {
+        QVERIFY2(!isLocalNetworkAddress(a), a);
+    }
+}
 
 void TestWebRtcClient::testVideoSendFailureClassification() {
     using namespace versus::webrtc;

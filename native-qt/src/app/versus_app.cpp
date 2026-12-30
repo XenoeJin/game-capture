@@ -2366,12 +2366,17 @@ webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot(ConnectionHealth *hea
     };
 
     webrtc::SelectedIcePath selected = webrtc::SelectedIcePath::Unknown;
+    bool allLocal = true;  // Fork: for the route wording only
     for (const auto &peer : peers) {
         std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
         if (!peer->client) {
             continue;
         }
         const webrtc::SelectedIcePath candidate = peer->client->selectedIcePath();
+        if (candidate == webrtc::SelectedIcePath::TurnRelay ||
+            (candidate == webrtc::SelectedIcePath::Stun && !peer->client->selectedRemoteIsLocal())) {
+            allLocal = false;
+        }
         if (health) {
             const auto video = peer->client->videoTransportStats();
             health->videoRttMs = std::max(health->videoRttMs, video.rttMs);
@@ -2383,6 +2388,9 @@ webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot(ConnectionHealth *hea
         if (rank(candidate) > rank(selected)) {
             selected = candidate;
         }
+    }
+    if (health) {
+        health->candidateLocal = allLocal && selected != webrtc::SelectedIcePath::Unknown;
     }
     return selected;
 }

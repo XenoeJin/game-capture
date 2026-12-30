@@ -101,6 +101,7 @@ struct ConnectionHealth {
     uint64_t videoRetransmissions = 0;
     std::string iceMode;
     std::string candidatePath;
+    bool candidateLocal = false;  // Fork: every connected viewer is at a local address, none relayed
     int resolvedIceServers = 0;
     int peerCount = 0;
     int hqPeerCount = 0;

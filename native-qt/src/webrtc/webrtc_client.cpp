@@ -26,7 +26,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <random>
@@ -1996,6 +1998,47 @@ SelectedIcePath WebRtcClient::selectedIcePath() const {
         return SelectedIcePath::Host;
     }
     return SelectedIcePath::Unknown;
+}
+
+bool isLocalNetworkAddress(const std::string &address) {
+    std::string a = address;
+    std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (const auto zone = a.find('%'); zone != std::string::npos) a.erase(zone);
+    if (a.rfind("::ffff:", 0) == 0 && a.find('.') != std::string::npos) a.erase(0, 7);
+    if (a.find(':') != std::string::npos) {
+        if (a == "::1") return true;
+        if (a.size() < 4) return false;
+        const std::string head = a.substr(0, 3);
+        if (head == "fe8" || head == "fe9" || head == "fea" || head == "feb") return true;  // fe80::/10 link-local
+        return head.rfind("fc", 0) == 0 || head.rfind("fd", 0) == 0;                        // fc00::/7 unique local
+    }
+    int part[4] = {0, 0, 0, 0};
+    char extra = 0;
+    if (std::sscanf(a.c_str(), "%d.%d.%d.%d%c", &part[0], &part[1], &part[2], &part[3], &extra) != 4) return false;
+    for (int p : part) if (p < 0 || p > 255) return false;
+    return part[0] == 10 || part[0] == 127 || (part[0] == 192 && part[1] == 168) ||
+           (part[0] == 172 && part[1] >= 16 && part[1] <= 31) || (part[0] == 169 && part[1] == 254);
+}
+
+bool WebRtcClient::selectedRemoteIsLocal() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !target->pc || !impl_->isCurrentTransport(target)) {
+        return false;
+    }
+    rtc::Candidate local;
+    rtc::Candidate remote;
+    try {
+        if (!target->pc->getSelectedCandidatePair(&local, &remote)) {
+            return false;
+        }
+        if (local.type() == rtc::Candidate::Type::Relayed || remote.type() == rtc::Candidate::Type::Relayed) {
+            return false;
+        }
+        const auto address = remote.address();
+        return address && isLocalNetworkAddress(*address);
+    } catch (...) {
+        return false;
+    }
 }
 
 }  // namespace versus::webrtc
