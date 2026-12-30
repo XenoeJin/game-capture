@@ -137,13 +137,13 @@ have to be re-applied by hand on the original layout. The parts:
 - Tested on the StreamPC with six steady tones at different levels on a six-input cable, reading
   the encoder input: Automatic -20.0 / -14.0 dBFS (inputs 1/2), Custom 3/4 -10.5 / -8.0, back to
   Automatic -20.0 / -14.0, all switched live; bar mute through UI Automation silenced the input.
-  Found by the G16 laptop session on build d769c52. Upstream-suitable as a behaviour fix, but it
+  Found by the G16 laptop session on build 0e28f57. Upstream-suitable as a behaviour fix, but it
   changes what existing users of multi-input devices get, so it needs the author's agreement.
 
 - **Sound bitrate list and defaults.** The Opus bitrate is a list of common values (64 to 510 kbps)
   with "Custom" for anything else. Stereo defaults to 160 kbps, the lowest common bitrate at which
   the received sound could not be told from the original on the real chain. Choosing six channels
-  sets 510. The stereo preset, which turns RED on, used 192 until `71e4e68` and uses 160 since (Jin's choice): RED halves the packet length to 5 ms,
+  sets 510. The stereo preset, which turns RED on, used 192 until `da3738e` and uses 160 since (Jin's choice): RED halves the packet length to 5 ms,
   and 160 with RED measured lower than 160 without it. Figures in `RESULTS.md` (folder above).
 - **Routing changes fade over one block** (about 10 ms) instead of cutting, and Custom rows are
   remembered per device when Automatic is chosen in between.
@@ -154,7 +154,7 @@ have to be re-applied by hand on the original layout. The parts:
 - Exit prompt buttons are one size; the two volume boxes have spoken names; the bar mute button
   says "Unmute" when muted.
 
-### Installer and firewall rule per copy (`6c65e17`)
+### Installer and firewall rule per copy (`f39c559`)
 
 - `native-qt/fork-installer.nsi` builds a setup program for the fork. It shares no name with
   `installer.nsi`: folder `Program Files\Game Capture Fork`, registry `HKLM\Software\GameCaptureFork`,
@@ -162,28 +162,28 @@ have to be re-applied by hand on the original layout. The parts:
   path (the official script uses `taskkill /IM game-capture.exe`, which would close both apps),
   refuses the official app's folder, and carries the Visual C++ runtime. Built by
   `C:\game-capture-fork\fork-installer.ps1`; needs NSIS. Silent install and uninstall tested
-  (see RESULTS.md); `4b8d598` fixes closing the running fork from the 32-bit setup.
+  (see RESULTS.md); `36e0eaa` fixes closing the running fork from the 32-bit setup.
 - Firewall: several rules may share the name "Game Capture Fork WebRTC UDP", one per program
   location. The app accepts any rule naming its own program; the app, the scripts and the
   installer add or delete only the rule for their own program.
 - "Add the rule" reports its outcome in a message box (it looks for the rule for up to 12 s).
 
-### Route label and preset buttons (`6930a09`, `a242bac`)
+### Route label and preset buttons (`ba08da7`, `8ed195c`)
 
-- **Route to viewers in plain words** (`6930a09`). The Statistics route line showed the raw
+- **Route to viewers in plain words** (`ba08da7`). The Statistics route line showed the raw
   candidate type; "STUN" read as if a server carried the stream, which it does not. It now shows
   "Direct (same network)" for HOST, "Direct" for STUN, "Relay server (not direct)" for TURN/RELAY,
   "Checking..." for UNKNOWN and "No viewers" for no peers. The diagnostics keep the technical
   names. `updateOperatorHealthUi` in `main_window.cpp`.
-- **Same network decided by the viewer's address** (`2d96add`). A browser hides its host address,
+- **Same network decided by the viewer's address** (`330a29f`). A browser hides its host address,
   so a viewer on the same computer or network is learnt as peer-reflexive and read "Direct" (found
-  by the G16 laptop on `a242bac`). `WebRtcClient::selectedRemoteIsLocal` and `isLocalNetworkAddress`
+  by the G16 laptop on `8ed195c`). `WebRtcClient::selectedRemoteIsLocal` and `isLocalNetworkAddress`
   (loopback, private, link-local; unit test in `test_webrtc_client.cpp`); `ConnectionHealth::candidateLocal`
   is true when no viewer is relayed and every viewer's address is local. Seen live on the StreamPC:
   a browser viewer on the same PC reads "Direct (same network)", adding a viewer from another
   network changes the line to "Direct", and it returns when that viewer leaves.
   The same commit makes the fork's uninstall page say that a running fork is closed.
-- **Your own presets as buttons** (`a242bac`). The original's saved profiles (Profiles menu) also
+- **Your own presets as buttons** (`8ed195c`). The original's saved profiles (Profiles menu) also
   appear as buttons beside the two built-in presets, with "Save as preset...". Right-click a
   button deletes it. Both places share one store and one list of settings: video and sound
   settings only, never the source, microphone or destination. The first four have buttons; all
