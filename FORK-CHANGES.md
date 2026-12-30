@@ -168,6 +168,20 @@ have to be re-applied by hand on the original layout. The parts:
   installer add or delete only the rule for their own program.
 - "Add the rule" reports its outcome in a message box (it looks for the rule for up to 12 s).
 
+### Route label and preset buttons (`6930a09`, `a242bac`)
+
+- **Route to viewers in plain words** (`6930a09`). The Statistics route line showed the raw
+  candidate type; "STUN" read as if a server carried the stream, which it does not. It now shows
+  "Direct (same network)" for HOST, "Direct" for STUN, "Relay server (not direct)" for TURN/RELAY,
+  "Checking..." for UNKNOWN and "No viewers" for no peers. The diagnostics keep the technical
+  names. `updateOperatorHealthUi` in `main_window.cpp`. Not yet looked at during a live stream.
+  The same commit makes the fork's uninstall page say that a running fork is closed.
+- **Your own presets as buttons** (`a242bac`). The original's saved profiles (Profiles menu) also
+  appear as buttons beside the two built-in presets, with "Save as preset...". Right-click a
+  button deletes it. Both places share one store and one list of settings: video and sound
+  settings only, never the source, microphone or destination. The first four have buttons; all
+  are in the menu. `main_window.cpp`, `main_window.h`. Upstream-suitable as a small addition.
+
 ## Known gaps
 
 - vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.
@@ -176,7 +190,8 @@ have to be re-applied by hand on the original layout. The parts:
 - Automated tests: all 24 suites pass on Windows (`tests-build.ps1` in the folder above the repository).
   `tests/test_main_window.cpp` was updated for the fork's settings name, tabbed pages and wording; each
   changed check is marked `Fork:`. It has not been run against the unchanged 0.2.71 source here.
-- A two-hour stream held 60 fps; the app's memory grew by about 70 MB over it (cause not yet found).
+- A two-hour stream held 60 fps; memory grows by about 13 MB an hour while live. Three copies side
+  by side showed the unchanged 0.2.71 grows by the same amount, so the fork did not add it.
 - Linux and macOS builds.
 
 ## Working on the fork
