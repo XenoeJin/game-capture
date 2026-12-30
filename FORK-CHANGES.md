@@ -1,10 +1,11 @@
 # Fork changes
 
-This is a private, unofficial fork of [Game Capture](https://github.com/steveseguin/game-capture)
+This is an unofficial personal fork of [Game Capture](https://github.com/steveseguin/game-capture)
 (AGPL-3.0), based on the tag `v0.2.71` (`cd5397d`). This file records what the fork changes, why,
 how each change was tested, and whether it could be offered to the original project.
 
-Nothing in this fork has been pushed or submitted anywhere.
+The branch `fork/main` is public at https://github.com/XenoeJin/game-capture since 30 Dec 2026.
+Nothing has been submitted to the original project.
 
 ## How the history is organised
 
@@ -12,8 +13,6 @@ The branch `fork/main` holds one commit per purpose on top of `v0.2.71`, in the 
 below. Each commit builds on its own. Commits 1 to 5 touch only the engine and do not depend on the
 fork's user interface, so each can be lifted out separately.
 
-`backup/ui-redesign-13-commits` is the original working history (13 commits in the order the work
-happened). It ends in exactly the same files as the first version of `fork/main`.
 
 | # | Commit title | Kind | Offer upstream? |
 |---|---|---|---|

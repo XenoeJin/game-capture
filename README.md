@@ -1,4 +1,34 @@
-# Game Capture
+# Game Capture (unofficial fork)
+
+> **This is an unofficial personal fork** of [steveseguin/game-capture](https://github.com/steveseguin/game-capture), based on version 0.2.71. It is not made, tested or supported by the original author. For the official app, its downloads and its help, go to the original project. Everything below the line further down is the original README, unchanged.
+
+## What this fork changes
+
+Windows only; the macOS and Linux builds have not been tried.
+
+- **Tabbed layout** (Stream, Video, Audio, Network, Statistics) with a fixed bottom bar for status, level meter, mute and Go Live.
+- **Live preview** drawn by the graphics card at the source's full frame rate, before and during the stream, with a tick box to turn it off.
+- **Level meters** on a -60 to 0 dBFS scale with OBS's colour points, peak hold and a clip marker; they run while idle.
+- **Input routing:** choose which inputs of a multi-input device feed each sent channel, with a level per input, changeable while live. Automatic sends inputs 1 and 2.
+- **Presets as buttons:** two built-in presets plus your own saved ones.
+- **Sound bitrate list** with common values; stereo defaults to 160 kbps.
+- **Fixes:** a crash on repeated go-live with the NVIDIA H.264 encoder; DirectShow-only cameras (such as the OBS Virtual Camera) and each camera's own sizes and rates; the app's own windows left out of the window list.
+- **Plain wording** for the route to viewers, statistics and prompts; a warning before quitting while live.
+- **Installs beside the official app:** its own name ("Game Capture Fork"), settings, data folder, firewall rule and setup program, so both can be installed and used on the same PC.
+
+The full record, with the reason for each change and how it was tested, is in [FORK-CHANGES.md](FORK-CHANGES.md).
+
+## Using it
+
+There are no downloads here. Build it from source on Windows: the CMake project is in `native-qt/` (C++20, Qt 6, Visual Studio's compiler). `native-qt/fork-installer.nsi` builds the fork's setup program (needs NSIS).
+
+## Licence
+
+AGPL-3.0, the same as the original; see [LICENSE](LICENSE). The original author's copyright notices are unchanged.
+
+---
+
+# Game Capture (original README)
 
 A free, open-source app for streaming games, app windows, and webcams to **VDO.Ninja and OBS**. Native Qt, hardware encoding, window audio capture, and shareable viewer links.
 
