@@ -2846,6 +2846,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         uint64_t clientTransportGeneration = 0;
         std::string selectedIcePath;
         webrtc::VideoTransportStats videoTransport;
+        bool remoteIsLocal = false;
         {
             std::lock_guard<std::mutex> lock(peer->negotiationMutex);
             bufferedLocalCandidateCount = static_cast<int>(peer->pendingCandidates.size());
@@ -2863,6 +2864,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
             if (peer->client) {
                 livePath = peer->client->selectedIcePath();
                 videoTransport = peer->client->videoTransportStats();
+                remoteIsLocal = peer->client->selectedRemoteIsLocal();  // Fork: for the connections list
             }
             std::lock_guard<std::mutex> lock(peer->diagnosticsMutex);
             if (livePath != webrtc::SelectedIcePath::Unknown) {
@@ -2938,6 +2940,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"stats_continuous", peer->statsContinuous.load(std::memory_order_relaxed)},
             {"selected_ice_path", selectedIcePath}
         };
+        item["transport"]["remote_is_local"] = remoteIsLocal;
         item["transport"]["video_kbps"] = videoTransport.videoKbps;
         item["transport"]["repair_percent"] = videoTransport.repairPercent;
         item["transport"]["repairs_limited"] = videoTransport.repairsLimited;

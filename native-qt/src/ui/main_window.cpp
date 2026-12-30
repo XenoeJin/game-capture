@@ -6520,8 +6520,83 @@ void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
     }
 }
 
+// Fork: one row per connection on the Statistics tab. Returns the share of all video sent that
+// goes to one full-quality viewer (0 to 1), or -1 when there is none. The per-connection rates
+// are measured on the wire and run a little higher than the total, which counts picture data
+// only, so the caller applies this share to the total rather than mixing the two.
+static double fillConnectionsTable(QTableWidget *table, const QJsonArray &peers) {
+    double fullQualityKbps = 0.0, allKbps = 0.0;
+    int fullQualityViewers = 0;
+    table->setRowCount(int(peers.size()));
+    int row = 0;
+    for (const auto &value : peers) {
+        const auto peer = value.toObject();
+        const auto transport = peer["transport"].toObject();
+        const auto room = peer["room"].toObject();
+        const auto media = peer["media"].toObject();
+        auto number = [](const QJsonValue &v, int digits = 0) {
+            return v.isDouble() && v.toDouble() >= 0 ? QString::number(v.toDouble(), 'f', digits) : QString("-");
+        };
+        const QString id = peer["uuid"].toString();
+        const QString label = peer["peer_label"].toString().trimmed();
+        const QString path = transport["selected_ice_path"].toString();
+        // "Route to viewers" above the table, in short: same network, direct, or through a relay server.
+        const QString route = path == "HOST" || (path == "STUN" && transport["remote_is_local"].toBool())
+                ? QStringLiteral("Same network")
+            : path == "STUN" ? QStringLiteral("Direct")
+            : path.contains("RELAY", Qt::CaseInsensitive) ? QStringLiteral("Relay") : QStringLiteral("-");
+        const QString tier = room["assigned_tier"].toString().toUpper();
+        const bool video = media["last_observed_video_track_active"].toBool();
+        const bool audio = media["last_observed_audio_track_active"].toBool();
+        QString role = room["role"].toString();
+        if (!role.isEmpty()) role[0] = role[0].toUpper();
+        if (video && transport["video_kbps"].isDouble()) {
+            allKbps += transport["video_kbps"].toDouble();
+            if (tier == "HQ") {
+                fullQualityKbps += transport["video_kbps"].toDouble();
+                ++fullQualityViewers;
+            }
+        }
+        const QStringList fields{label.isEmpty() ? id.left(8) : label, role.isEmpty() ? QStringLiteral("-") : role, route,
+            tier == "HQ" ? QStringLiteral("Full") : tier == "LQ" ? QStringLiteral("Low") : QStringLiteral("-"),
+            video ? QStringLiteral("Yes") : QStringLiteral("-"), audio ? QStringLiteral("Yes") : QStringLiteral("-"),
+            video ? number(transport["video_kbps"]) : QStringLiteral("-"), number(transport["video_rtt_ms"], 1),
+            number(transport["video_loss_percent"], 1), number(transport["video_retransmissions"])};
+        for (int col = 0; col < fields.size(); ++col) {
+            if (!table->item(row, col)) table->setItem(row, col, new QTableWidgetItem());
+            table->item(row, col)->setText(fields[col]);
+            if (col >= 1) table->item(row, col)->setTextAlignment(Qt::AlignCenter);
+        }
+        table->item(row, 0)->setToolTip(id.toHtmlEscaped());
+        ++row;
+    }
+    return fullQualityViewers > 0 && allKbps > 0 ? fullQualityKbps / fullQualityViewers / allKbps : -1.0;
+}
+
 void MainWindow::updateStats(const StreamStats &stats) {
-    statsPanel_->updateStats(stats);
+    StreamStats shown = stats;
+    // Fork: the connection list and the per-viewer figures are worked out only while the
+    // Statistics tab is showing; they need the full diagnostics.
+    const auto *tabs = findChild<QTabWidget *>("mainTabs");
+    auto *table = statsPanel_->connectionsTable();
+    if (core_ && isLive_ && !core_->isExternalOutput() && tabs && tabs->currentWidget() &&
+        tabs->currentWidget()->isAncestorOf(statsPanel_)) {
+        const auto data = QJsonDocument::fromJson(QByteArray::fromStdString(core_->buildDiagnosticsJson())).object();
+        const auto metrics = core_->getStreamMetrics();
+        const double share = fillConnectionsTable(table, data["peers"].toArray());
+        shown.videoPerViewer = share > 0 ? stats.videoBitrate * share : -1.0;
+        shown.videoViewers = metrics.activeVideoPeers;
+        shown.audioViewers = metrics.activeAudioPeers;
+        shown.audioPerViewer = metrics.activeAudioPeers > 0 ? stats.audioBitrate / metrics.activeAudioPeers : -1.0;
+        shown.videoSetKbps = selectedBitrateKbps();
+        const bool opus = audioCodecSelect_ && audioCodecSelect_->currentData().toString() != "pcm";
+        shown.audioSetKbps = opus && audioBitrateSpin_ ? audioBitrateSpin_->value() : 0;
+        const bool sixChannels = audioChannelsSelect_ && audioChannelsSelect_->currentData().toInt() == 6;
+        shown.audioRed = opus && !sixChannels && audioRedCheck_ && audioRedCheck_->isChecked();
+    } else if (table) {
+        table->setRowCount(0);
+    }
+    statsPanel_->updateStats(shown);
 }
 
 void MainWindow::onTrayIconActivated(QSystemTrayIcon::ActivationReason reason) {

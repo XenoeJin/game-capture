@@ -3,6 +3,7 @@
 #include <QWidget>
 #include <QLabel>
 #include <QGridLayout>
+#include <QTableWidget>
 
 namespace versus::ui {
 
@@ -23,6 +24,15 @@ struct StreamStats {
     std::string encoder;
     double rtt = -1.0;           // ms, negative when unavailable
     int packetsLost = 0;
+    // Fork: the bitrate rows show what one viewer gets beside the total sent to all of them, and
+    // the value set in the app. Negative or zero when not known.
+    double videoPerViewer = -1.0;  // kbps to one full-quality viewer
+    double audioPerViewer = -1.0;  // kbps to one viewer
+    int videoViewers = 0;
+    int audioViewers = 0;
+    int videoSetKbps = 0;
+    int audioSetKbps = 0;
+    bool audioRed = false;
 };
 
 class StatsPanel : public QWidget {
@@ -33,6 +43,8 @@ class StatsPanel : public QWidget {
 
     void updateStats(const StreamStats &stats);
     void clear();
+    // Fork: one row per connection, filled by the main window while live.
+    QTableWidget *connectionsTable() const { return connectionsTable_; }
 
   private:
     void setupUI();
@@ -45,6 +57,8 @@ class StatsPanel : public QWidget {
     QLabel *codecValue_ = nullptr;
     QLabel *encoderValue_ = nullptr;
     QLabel *rttValue_ = nullptr;
+    QLabel *connectionsTitle_ = nullptr;
+    QTableWidget *connectionsTable_ = nullptr;
 };
 
 }  // namespace versus::ui

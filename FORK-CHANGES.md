@@ -281,6 +281,24 @@ clicking "NDI Webcam Video".
 - **Making a release:** raise `FORK_RELEASE`, commit, tag the commit `v<number>`, build, then
   `fork-installer.ps1` (folder above the repository) names the setup program after the version.
 
+### Statistics: per viewer, total, and a connections list (30 Dec 2026)
+
+- The video and audio bitrates the app measures are everything sent, added up over all viewers
+  (`videoBytesSent_`, `audioBytesSent_` in `versus_app.cpp`), not the encoder's output. With several
+  viewers the Statistics rows now read "N kbps per viewer | M kbps total to K viewers", followed by
+  the value set in the app, and for sound "sent twice by RED" when that applies. With one viewer
+  the row is the plain figure and the set value.
+- Per viewer for video is the total scaled by the share of a full-quality viewer's connection
+  among all connections; the per-connection rates are measured on the wire over their own window,
+  so it is an estimate. For sound it is the total divided by the viewers receiving sound.
+- A "Connections" table on the Statistics tab lists every connection: viewer label or id, role,
+  route (same network, direct, relay), quality (full or the 640x360 room stream), whether it
+  receives video and sound, its video rate, delay, loss and resent packets. Filled from
+  `buildDiagnosticsJson()` once a second, only while that tab is showing. The diagnostics gain
+  `transport.remote_is_local`. The original's View > Viewer statistics window is unchanged.
+- Seen live in a room with two scene viewers and a director: 11121 kbps per viewer, 24515 total
+  (set: 12000); sound 521 per viewer, 1564 total (set: 256, sent twice by RED); three rows.
+
 ### README
 
 - `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The

@@ -1,5 +1,8 @@
 #include "versus/ui/stats_panel.h"
 
+#include <algorithm>
+
+#include <QHeaderView>
 #include <QVBoxLayout>
 
 namespace versus::ui {
@@ -76,13 +79,52 @@ void StatsPanel::setupUI() {
     gridLayout->addWidget(rttValue_, row++, 1);
 
     mainLayout->addLayout(gridLayout);
+
+    // Fork: every connection, one per row.
+    connectionsTitle_ = new QLabel("Connections:", this);
+    connectionsTitle_->setFont(titleFont);
+    connectionsTitle_->setContentsMargins(0, 12, 0, 0);
+    mainLayout->addWidget(connectionsTitle_);
+    connectionsTable_ = new QTableWidget(0, 10, this);
+    connectionsTable_->setObjectName("connectionsTable");
+    connectionsTable_->setHorizontalHeaderLabels(
+        {"Viewer", "Role", "Route", "Quality", "Video", "Audio", "Video kbps", "Delay ms", "Loss %", "Resent"});
+    connectionsTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    connectionsTable_->verticalHeader()->hide();
+    connectionsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    connectionsTable_->setSelectionMode(QAbstractItemView::NoSelection);
+    connectionsTable_->setFocusPolicy(Qt::NoFocus);
+    connectionsTable_->setToolTip("Route: how the stream reaches this connection. Quality: full, or the 640x360 room stream. "
+                                  "Video and Audio: whether it is receiving each. Delay: round trip from its video reports.");
+    mainLayout->addWidget(connectionsTable_);
 }
 
 void StatsPanel::updateStats(const StreamStats &stats) {
-    videoBitrateValue_->setText(QString::number(stats.videoBitrate, 'f', 0) +
-        (stats.videoBitrateIsTarget ? " kbps target" : " kbps"));
-    audioBitrateValue_->setText(QString::number(stats.audioBitrate, 'f', 0) +
-        (stats.audioBitrateIsTarget ? " kbps target" : " kbps"));
+    // Fork: the measured figure is everything sent, added up over all viewers. With more than one
+    // viewer, show what a single viewer gets first, which is what the bitrate setting controls.
+    auto bitrateText = [](double total, bool isTarget, double perViewer, int viewers, const QString &set) {
+        if (isTarget) return QString::number(total, 'f', 0) + " kbps target";
+        QString text = viewers > 1 && perViewer > 0
+            ? QString("%1 kbps per viewer  |  %2 kbps total to %3 viewers")
+                  .arg(perViewer, 0, 'f', 0).arg(total, 0, 'f', 0).arg(viewers)
+            : QString::number(total, 'f', 0) + " kbps";
+        if (!set.isEmpty()) text += QString("   (set: %1)").arg(set);
+        return text;
+    };
+    videoBitrateValue_->setText(bitrateText(stats.videoBitrate, stats.videoBitrateIsTarget, stats.videoPerViewer,
+        stats.videoViewers, stats.videoSetKbps > 0 ? QString("%1 kbps").arg(stats.videoSetKbps) : QString()));
+    audioBitrateValue_->setText(bitrateText(stats.audioBitrate, stats.audioBitrateIsTarget, stats.audioPerViewer,
+        stats.audioViewers, stats.audioSetKbps > 0
+            ? QString("%1 kbps%2").arg(stats.audioSetKbps).arg(stats.audioRed ? ", sent twice by RED" : "")
+            : QString()));
+    const bool listConnections = connectionsTable_->rowCount() > 0;
+    connectionsTitle_->setVisible(listConnections);
+    connectionsTable_->setVisible(listConnections);
+    if (listConnections) {
+        const int rows = std::min(connectionsTable_->rowCount(), 10);
+        connectionsTable_->setFixedHeight(connectionsTable_->horizontalHeader()->height() +
+                                          rows * connectionsTable_->verticalHeader()->defaultSectionSize() + 4);
+    }
     QString rate = QString::number(stats.frameRate, 'f', 1) +
         (stats.frameRateIsTarget ? " fps target" : " fps");
     if (stats.captureRate >= 0)
@@ -121,6 +163,9 @@ void StatsPanel::clear() {
     codecValue_->setText("-");
     encoderValue_->setText("-");
     updateRttColor(-1);
+    connectionsTable_->setRowCount(0);
+    connectionsTitle_->setVisible(false);
+    connectionsTable_->setVisible(false);
 }
 
 void StatsPanel::updateRttColor(double rtt) {
