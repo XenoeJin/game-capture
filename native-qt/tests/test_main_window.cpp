@@ -990,7 +990,11 @@ void TestMainWindow::testCameraSelectionPreviewMessaging() {
     QVERIFY(preview->text().contains("Test Webcam"));
     QVERIFY(preview->text().contains("Microphone:"));
     QVERIFY(preview->text().contains("Audio is disabled"));
-    QVERIFY(preview->text().contains("opens when streaming starts"));
+    // Fork: the last line says what the live preview is doing with the camera. With the preview on
+    // it is being opened now; the original text is only shown with the preview switched off.
+    QVERIFY2(preview->text().contains("Opening the camera for the preview") ||
+             preview->text().contains("No picture from this camera") ||
+             preview->text().contains("opens when streaming starts"), qPrintable(preview->text()));
 }
 
 void TestMainWindow::testIceModeOptions() {

@@ -254,6 +254,11 @@ clicking "NDI Webcam Video".
 - Reading a camera's sizes and rates (about 270 ms, `refreshCameraModes`) also runs on a thread of
   its own with its own capture object; `applyCameraModes` fills the lists when they arrive, and the
   preview waits for them so the camera is opened once.
+- The message shown in the preview's place for a selected camera ended with the original's
+  "Camera opens when streaming starts", which the idle preview made untrue. Its last line now says
+  what is happening: "Opening the camera for the preview...", "No picture from this camera. Check
+  that its source is running; trying again every 15 seconds", or, with the preview unticked,
+  "Live preview is off. The camera opens when streaming starts". Seen in all three states.
 - Measured by asking the window to answer a message every 100 ms: after clicking an NDI webcam
   with no source the longest answer was 6 ms over 12 s and 0 ms over 26 s that included a failed
   open and a retry. Before, the log shows 8-second opens back to back. OBS Virtual Camera still

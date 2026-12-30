@@ -247,6 +247,14 @@ static void fitWindowToStreamTab(QWidget *window, int attempts = 20) {
     }
 }
 
+// Fork: what the preview is doing with the selected camera, for the message shown in its place.
+static QString cameraPreviewStateLine(bool previewOn, bool noPicture) {
+    if (!previewOn) return QStringLiteral("Live preview is off. The camera opens when streaming starts");
+    if (noPicture)
+        return QStringLiteral("No picture from this camera. Check that its source is running;\ntrying again every 15 seconds");
+    return QStringLiteral("Opening the camera for the preview...");
+}
+
 // Fork: switch to the tab that holds a control and scroll it into view.
 static void revealControl(QWidget *window, QWidget *target) {
     if (!window || !target) return;
@@ -7138,6 +7146,13 @@ void MainWindow::updatePreviewSurface() {
             }
         }
     }
+    // Keep the camera message's last line in step with what is happening.
+    const QVariant cameraInfo = previewLabel_ ? previewLabel_->property("forkCameraInfo") : QVariant();
+    if (cameraInfo.isValid() && mode == "camera" && !selectedWindowId_.isEmpty() && !busy) {
+        const QString text = cameraInfo.toString() + '\n' +
+            cameraPreviewStateLine(enabled, idlePreview_ && idlePreview_->failedAtLeastAgo(0));
+        if (previewLabel_->text() != text) previewLabel_->setText(text);
+    }
     const bool showSurface = enabled && previewSurface_->hasRecentPicture();
     QWidget *wanted = showSurface ? static_cast<QWidget *>(previewSurface_) : static_cast<QWidget *>(previewLabel_);
     if (previewStack_->currentWidget() != wanted) previewStack_->setCurrentWidget(wanted);
@@ -8078,6 +8093,7 @@ void MainWindow::refreshSelectedWindowPreview() {
     if (!previewLabel_) {
         return;
     }
+    previewLabel_->setProperty("forkCameraInfo", QVariant());  // set again below for a selected camera
     if (!platform::capabilities().canCapture()) {
         previewLabel_->setText(platform::capabilities().unavailableReason);
         previewLabel_->setWordWrap(true);
@@ -8181,7 +8197,12 @@ void MainWindow::refreshSelectedWindowPreview() {
                     .arg(sourceHealth.height);
             }
         }
-        lines << "Camera opens when streaming starts";
+        // Fork: the last line says what the preview is doing with the camera right now; it is kept
+        // current by updatePreviewSurface. The original text ("Camera opens when streaming starts")
+        // is only true with the live preview switched off.
+        previewLabel_->setProperty("forkCameraInfo", lines.join('\n'));
+        lines << cameraPreviewStateLine(smoothPreviewCheck_ && smoothPreviewCheck_->isChecked(),
+                                        idlePreview_ && idlePreview_->failedAtLeastAgo(0));
         previewLabel_->setText(lines.join('\n'));
 #ifdef __linux__
         previewLabel_->setAccessibleDescription(previewLabel_->text());
