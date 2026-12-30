@@ -8090,6 +8090,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     bool sentKeyframe = false;
     uint64_t videoBytesSentThisCall = 0;
     std::vector<int64_t> primaryPtsSentThisCall;
+    std::vector<int64_t> lowQualityPtsSentThisCall;  // Fork: counted apart from the full-quality stream
     int sentWidth = 0;
     int sentHeight = 0;
     const std::size_t hqPacketBytes = hqPacket.data.size();
@@ -8423,7 +8424,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 ++packet.pacingSlot;
                 sentAny = true;
                 videoBytesSentThisCall += packet.data.size();
-                primaryPtsSentThisCall.push_back(packet.pts);
+                lowQualityPtsSentThisCall.push_back(packet.pts);
                 peer->videoBytesSent.fetch_add(packet.data.size(), std::memory_order_relaxed);
                 peer->videoFramesSent.fetch_add(1, std::memory_order_relaxed);
                 advanceMonotonic(peer->lastPrimaryPtsSent, packet.pts);
@@ -8450,9 +8451,24 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             std::unique(primaryPtsSentThisCall.begin(), primaryPtsSentThisCall.end()),
             primaryPtsSentThisCall.end());
         videoBytesSent_.fetch_add(videoBytesSentThisCall, std::memory_order_relaxed);
-        videoFramesSent_.fetch_add(
-            std::max<std::size_t>(1, primaryPtsSentThisCall.size()),
-            std::memory_order_relaxed);
+        // Fork: the frame rate shown is the full-quality stream's. The 640x360 room stream runs at
+        // its own rate beside it, and adding both made 60 fps read as 90. Its frames are counted
+        // only while no full-quality frame has gone out for a second (every viewer on low quality).
+        std::sort(lowQualityPtsSentThisCall.begin(), lowQualityPtsSentThisCall.end());
+        lowQualityPtsSentThisCall.erase(
+            std::unique(lowQualityPtsSentThisCall.begin(), lowQualityPtsSentThisCall.end()),
+            lowQualityPtsSentThisCall.end());
+        const int64_t sentNowMs = steadyNowMs();
+        std::size_t framesToCount = 0;
+        if (!primaryPtsSentThisCall.empty()) {
+            lastFullQualityFrameSentMs_.store(sentNowMs, std::memory_order_relaxed);
+            framesToCount = primaryPtsSentThisCall.size();
+        } else if (lowQualityPtsSentThisCall.empty()) {
+            framesToCount = 1;
+        } else if (sentNowMs - lastFullQualityFrameSentMs_.load(std::memory_order_relaxed) > 1000) {
+            framesToCount = lowQualityPtsSentThisCall.size();
+        }
+        videoFramesSent_.fetch_add(framesToCount, std::memory_order_relaxed);
         if (sentWidth > 0 && sentHeight > 0) {
             lastSentWidth_.store(sentWidth, std::memory_order_relaxed);
             lastSentHeight_.store(sentHeight, std::memory_order_relaxed);

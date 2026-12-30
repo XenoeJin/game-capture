@@ -2516,6 +2516,9 @@ void MainWindow::setupUI() {
         auto *scroll = new QScrollArea(this);
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
+        // Fork: the scroll bar's space is always reserved. When it only appeared once a page grew
+        // (opening a collapsed group), the page lost its width and everything shifted sideways.
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
         scroll->setWidget(page);
         tabs->addTab(scroll, title);
         return pageLayout;
@@ -2564,6 +2567,17 @@ void MainWindow::setupUI() {
         connect(toggle, &QToolButton::toggled, body, [toggle, body](bool open) {
             toggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
             body->setVisible(open);
+            // Fork: settle the page's new height now, so it is painted once in its final layout
+            // instead of first squeezed into the old height.
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+            // Bring what was just opened into view; it usually opens below the visible part.
+            if (!open) return;
+            QScrollArea *scroll = nullptr;
+            for (QWidget *w = body->parentWidget(); w && !scroll; w = w->parentWidget())
+                scroll = qobject_cast<QScrollArea *>(w);
+            if (!scroll) return;
+            scroll->ensureWidgetVisible(body, 0, 12);
         });
         pageLayout->addWidget(toggle);
         pageLayout->addWidget(body);
@@ -4108,8 +4122,12 @@ void MainWindow::setupUI() {
     auto refreshBarSummary = [this, barSummary] {
         if (isLive_ && core_ && !testingLocally_ && !stopInProgress_) {
             const auto metrics = core_->getStreamMetrics();
+            // Fork: "watching" is who receives video; connections that take no video (a room's
+            // director or member list) are named apart, as on the Statistics tab.
             const QString viewers = core_->isExternalOutput() ? QString()
-                : QString("%1 %2  |  ").arg(metrics.activeVideoPeers).arg(metrics.activeVideoPeers == 1 ? "viewer" : "viewers");
+                : QString("%1 watching%2  |  ").arg(metrics.activeVideoPeers)
+                      .arg(metrics.peerCount > metrics.activeVideoPeers
+                               ? QString(" (%1 connected)").arg(metrics.peerCount) : QString());
             const bool frozen = metrics.secondsSincePictureChange >= 5.0 && !audioOnlyCheck_->isChecked();
             barSummary->setText(QString("%1%2 fps  |  %3 kbps%4")
                 .arg(viewers).arg(metrics.frameRate, 0, 'f', 1).arg(metrics.videoBitrateKbps, 0, 'f', 0)
@@ -6638,7 +6656,7 @@ void MainWindow::updateOutputControls() {
             freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
-    setFormRowVisible(advancedForm_, remoteControlTokenInput_, vdo && remoteControlCheck_->isChecked());
+    setFormRowVisible(advancedForm_, remoteControlTokenInput_, vdo);  // Fork: greyed out, not hidden, while off
 #ifdef __APPLE__
     setFormRowVisible(advancedForm_, alphaWorkflowCheck_, vdo &&
         (!sourceModeSelect_ || sourceModeSelect_->currentData().toString() == "window" ||
@@ -7547,8 +7565,8 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         : rawPath.isEmpty() ? QStringLiteral("-") : rawPath;
 
     if (connectionHealthLabel_) {
-        connectionHealthLabel_->setText(QString("Viewers connected:  %1   (%2 full quality, %3 low quality)\n"
-                                                "Receiving video / audio:  %4 / %5\n"
+        connectionHealthLabel_->setText(QString("Connected:  %1   (%2 full quality, %3 low quality)\n"
+                                                "Watching (receiving video / audio):  %4 / %5\n"
                                                 "Route to viewers:  %6   (connection mode: %7)")
             .arg(health.peerCount)
             .arg(health.hqPeerCount)

@@ -646,6 +646,7 @@ class VersusApp {
     std::atomic<int64_t> lastPictureChangeMs_{0};
     uint64_t lastPictureSignature_ = 0;
     std::atomic<uint64_t> videoFramesSent_{0};
+    std::atomic<int64_t> lastFullQualityFrameSentMs_{0};  // Fork: see the frame count in the send path
     std::atomic<uint64_t> videoFramesDropped_{0};
     std::atomic<uint64_t> audioPacketsSent_{0};
     std::atomic<uint64_t> videoEncodeFailures_{0};

@@ -196,14 +196,30 @@ All in `native-qt/src/ui/main_window.cpp`; seen in the running app on the Stream
   with a real many-input interface here; the same setting is used for the device list.
 - **Quit prompt:** the focused button's dark outline made it look smaller than the other two. The
   prompt uses a light outline; all three measure 148 x 34.
-- **Remote control token row is always shown**, greyed out until the box is ticked (as the original
-  does). Showing and hiding it changed the page's height and made the Network tab jump: ten frames
+- **Remote control token row is always shown**, greyed out until the box is ticked. Showing and
+  hiding it (in two places) changed the page's height and made the Network tab jump: ten frames
   around the click were all identical after the change, three different ones before.
 - **View link wraps inside its column.** A long link (room, password and options) had no place to
   wrap and widened the Stream tab into a sideways scroll. The shown text has invisible break points
   after each "&" and "/"; the link can be clicked but no longer selected, and "Copy view link" copies
   the real one. Checked live with a 120-character link at 1120 x 860.
 - **Minimum window width 1060** (was 900), below which the bottom bar's buttons were cut off.
+
+### Frame rate, viewer counts and collapsed groups (30 Dec 2026, late)
+
+- **Frame rate is the full-quality stream's.** With "Send 640x360 to room guests and directors" on,
+  the 30 fps low-quality stream's frames were added to the same counter, so 60 fps read as 90 (the
+  original does the same). `versus_app.cpp` now counts low-quality frames apart and uses them only
+  while no full-quality frame has gone out for a second. Seen live in a room: one scene viewer and
+  one director, 60.0 fps; director only, 30 fps. Upstream-suitable.
+- **Viewer counts say what they count.** The bottom bar reads "N watching", with "(M connected)"
+  when more connections exist than take video; Statistics reads "Connected" and "Watching
+  (receiving video / audio)". The "(M connected)" form was not seen live.
+- **Opening a collapsed group no longer shifts the page sideways.** Each tab's scroll bar space is
+  always reserved, and the opened group is scrolled into view. A redraw flicker of about 40 ms while
+  the group opens remains; forcing the layout or the repaint did not remove it.
+- Known and left alone: with several viewers the audio bitrate shown is the total over all viewers
+  (two viewers at 256 kbps with RED read 1039 kbps).
 
 ### README
 
