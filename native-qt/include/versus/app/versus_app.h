@@ -101,6 +101,7 @@ struct ConnectionHealth {
     uint64_t videoRetransmissions = 0;
     std::string iceMode;
     std::string candidatePath;
+    int connectedPeers = 0;  // Fork: connections that are up right now (peerCount also holds ones that left)
     bool candidateLocal = false;  // Fork: every connected viewer is at a local address, none relayed
     int resolvedIceServers = 0;
     int peerCount = 0;
@@ -267,6 +268,9 @@ class VersusApp {
     float getAudioLevelRms() const;
     float getAudioPeak() const;
     float getOutputChannelPeak(size_t channel) const;
+    // Fork: connections whose transport is connected right now. A connection that drops is kept for
+    // 90 seconds in case it comes back, and is still in peerCount for that time.
+    int connectedPeerCount() const;
     // Fork: in six-channel mode, each source's own six channels after its gain and before the mix.
     float getPrimaryChannelPeak(size_t channel) const;
     float getAdditionalChannelPeak(size_t channel) const;

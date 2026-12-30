@@ -2416,8 +2416,27 @@ webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot(ConnectionHealth *hea
     return selected;
 }
 
+int VersusApp::connectedPeerCount() const {
+    std::vector<std::shared_ptr<PeerSession>> peers;
+    {
+        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+        peers.reserve(peerSessions_.size());
+        for (const auto &[key, peer] : peerSessions_) {
+            (void)key;
+            if (peer) peers.push_back(peer);
+        }
+    }
+    int connected = 0;
+    for (const auto &peer : peers) {
+        std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+        if (peer->client && peer->client->connectionState() == webrtc::ConnectionState::Connected) ++connected;
+    }
+    return connected;
+}
+
 ConnectionHealth VersusApp::getConnectionHealth() const {
     ConnectionHealth health;
+    health.connectedPeers = connectedPeerCount();
     const StreamMetrics metrics = buildStreamMetricsSnapshot(false);
     health.videoBitrateKbps = metrics.videoBitrateKbps;
     health.audioBitrateKbps = metrics.audioBitrateKbps;
@@ -2868,6 +2887,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         std::string selectedIcePath;
         webrtc::VideoTransportStats videoTransport;
         bool remoteIsLocal = false;
+        bool transportConnected = false;
         {
             std::lock_guard<std::mutex> lock(peer->negotiationMutex);
             bufferedLocalCandidateCount = static_cast<int>(peer->pendingCandidates.size());
@@ -2886,6 +2906,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
                 livePath = peer->client->selectedIcePath();
                 videoTransport = peer->client->videoTransportStats();
                 remoteIsLocal = peer->client->selectedRemoteIsLocal();  // Fork: for the connections list
+                transportConnected = peer->client->connectionState() == webrtc::ConnectionState::Connected;
             }
             std::lock_guard<std::mutex> lock(peer->diagnosticsMutex);
             if (livePath != webrtc::SelectedIcePath::Unknown) {
@@ -2962,6 +2983,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"selected_ice_path", selectedIcePath}
         };
         item["transport"]["remote_is_local"] = remoteIsLocal;
+        item["transport"]["connected"] = transportConnected;
         item["transport"]["video_kbps"] = videoTransport.videoKbps;
         item["transport"]["repair_percent"] = videoTransport.repairPercent;
         item["transport"]["repairs_limited"] = videoTransport.repairsLimited;

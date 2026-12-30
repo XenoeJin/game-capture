@@ -334,6 +334,19 @@ clicking "NDI Webcam Video".
   Not seen with sound on the computer row, or with a six-channel input: the six-channel virtual
   cable refused the test tones that day (waveOut errors 11 and 4).
 
+### Connections that have left are no longer listed (31 Dec 2026)
+
+- Reported by Jin from a live room: connections that had left stayed in the Connections table, and
+  their route changed from "Same network" to "Direct". The engine keeps a dropped connection for
+  90 seconds (`kDisconnectedPeerPruneMs`) in case it comes back, and the table listed every session
+  the diagnostics hold. A closed connection has no address left to judge, hence "Direct".
+- The diagnostics gain `transport.connected` (the transport's state is Connected) and the table
+  lists only those. `VersusApp::connectedPeerCount()` gives the same count to the "Connected" line
+  and to "(N connected)" on the bottom bar, which used the engine's total. The "full quality / low
+  quality" breakdown on that line is gone; the table's Quality column shows it per connection.
+- Seen on the StreamPC with two browser viewers: both listed; one closed at 01:33:10 and the list
+  and both counts showed one within about a second; with none left, zero rows and "No viewers".
+
 ### Stereo sender, viewer asking for six channels (31 Dec 2026, with the Bridge)
 
 Measured for Jin's question to the Bridge. Fork, stereo Opus 256 with RED. A plain stereo viewer

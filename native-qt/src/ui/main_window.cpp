@@ -4254,8 +4254,8 @@ void MainWindow::setupUI() {
             // director or member list) are named apart, as on the Statistics tab.
             const QString viewers = core_->isExternalOutput() ? QString()
                 : QString("%1 watching%2  |  ").arg(metrics.activeVideoPeers)
-                      .arg(metrics.peerCount > metrics.activeVideoPeers
-                               ? QString(" (%1 connected)").arg(metrics.peerCount) : QString());
+                      .arg(core_->connectedPeerCount() > metrics.activeVideoPeers
+                               ? QString(" (%1 connected)").arg(core_->connectedPeerCount()) : QString());
             const bool frozen = metrics.secondsSincePictureChange >= 5.0 && !audioOnlyCheck_->isChecked();
             barSummary->setText(QString("%1%2 fps  |  %3 kbps%4")
                 .arg(viewers).arg(metrics.frameRate, 0, 'f', 1).arg(metrics.videoBitrateKbps, 0, 'f', 0)
@@ -6634,11 +6634,18 @@ void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
 static double fillConnectionsTable(QTableWidget *table, const QJsonArray &peers) {
     double fullQualityKbps = 0.0, allKbps = 0.0;
     int fullQualityViewers = 0;
-    table->setRowCount(int(peers.size()));
+    // Only connections that are up right now. The engine keeps one that dropped for 90 seconds in
+    // case it comes back; listing those made viewers seem never to leave, and their route read
+    // "Direct" because a closed connection no longer has an address to judge.
+    int connected = 0;
+    for (const auto &value : peers)
+        if (value.toObject()["transport"].toObject()["connected"].toBool()) ++connected;
+    table->setRowCount(connected);
     int row = 0;
     for (const auto &value : peers) {
         const auto peer = value.toObject();
         const auto transport = peer["transport"].toObject();
+        if (!transport["connected"].toBool()) continue;
         const auto room = peer["room"].toObject();
         const auto media = peer["media"].toObject();
         auto number = [](const QJsonValue &v, int digits = 0) {
@@ -7915,12 +7922,12 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         : rawPath.isEmpty() ? QStringLiteral("-") : rawPath;
 
     if (connectionHealthLabel_) {
-        connectionHealthLabel_->setText(QString("Connected:  %1   (%2 full quality, %3 low quality)\n"
-                                                "Watching (receiving video / audio):  %4 / %5\n"
-                                                "Route to viewers:  %6   (connection mode: %7)")
-            .arg(health.peerCount)
-            .arg(health.hqPeerCount)
-            .arg(health.lqPeerCount)
+        // Fork: connections that are up now; the engine's own count also holds ones that left in
+        // the last 90 seconds. Full or low quality is shown per connection in the table below.
+        connectionHealthLabel_->setText(QString("Connected:  %1\n"
+                                                "Watching (receiving video / audio):  %2 / %3\n"
+                                                "Route to viewers:  %4   (connection mode: %5)")
+            .arg(health.connectedPeers)
             .arg(health.activeVideoPeers)
             .arg(health.activeAudioPeers)
             .arg(candidatePath)
