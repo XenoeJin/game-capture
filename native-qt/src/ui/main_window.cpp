@@ -96,6 +96,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <thread>
 #include <cmath>
 #include <exception>
 
@@ -1126,30 +1129,54 @@ class IdlePreviewSource final {
 
     const QString &key() const { return key_; }
 
+    // A camera that sent no picture: true once that is at least `ms` old, so the caller may try again.
+    bool failedAtLeastAgo(qint64 ms) const {
+#ifdef _WIN32
+        if (!session_ || session_->state.load(std::memory_order_acquire) != Session::Failed) return false;
+        return QDateTime::currentMSecsSinceEpoch() - session_->failedAtMs.load(std::memory_order_acquire) >= ms;
+#else
+        Q_UNUSED(ms);
+        return false;
+#endif
+    }
+
     bool start(const QString &key, const QString &mode, const std::string &id, int width, int height, int fps) {
         stop();
 #ifdef _WIN32
-        const auto deliver = [this](video::CapturedFrame frame) {
-            if (onFrame) onFrame(std::make_shared<const video::CapturedFrame>(std::move(frame)));
+        auto session = std::make_shared<Session>();
+        // Frames from a source that has been let go are dropped; the weak pointer avoids a cycle.
+        const auto deliver = [weak = std::weak_ptr<Session>(session), forward = onFrame](video::CapturedFrame frame) {
+            const auto alive = weak.lock();
+            if (!alive || !alive->active.load(std::memory_order_acquire) || !forward) return;
+            forward(std::make_shared<const video::CapturedFrame>(std::move(frame)));
         };
-        bool started = false;
         if (mode == "window") {
-            window_ = std::make_unique<video::WindowCapture>();
-            window_->setFrameCallback(deliver);
-            started = window_->startCapture(id, width, height, fps);
-        } else if (mode == "camera") {
-            camera_ = std::make_unique<video::CameraCapture>();
-            camera_->setFrameCallback(deliver);
-            started = camera_->startCapture(id, width, height, fps);
+            session->window = std::make_unique<video::WindowCapture>();
+            session->window->setFrameCallback(deliver);
+            if (!session->window->startCapture(id, width, height, fps)) return false;
+            session->state.store(Session::Running, std::memory_order_release);
         } else if (mode == "spout") {
-            spout_ = std::make_unique<video::SpoutCapture>();
-            spout_->setFrameCallback(deliver);
-            started = spout_->startCapture(id, width, height, fps);
-        }
-        if (!started) {
-            stop();
+            session->spout = std::make_unique<video::SpoutCapture>();
+            session->spout->setFrameCallback(deliver);
+            if (!session->spout->startCapture(id, width, height, fps)) return false;
+            session->state.store(Session::Running, std::memory_order_release);
+        } else if (mode == "camera") {
+            // Opening a camera waits for its first picture, up to 8 seconds for one that sends none
+            // (an NDI webcam without a source, OBS Virtual Camera while OBS is closed). On the
+            // interface thread that froze the whole app, so it runs on a thread of its own.
+            session->camera = std::make_unique<video::CameraCapture>();
+            session->camera->setFrameCallback(deliver);
+            std::thread([session, id, width, height, fps] {
+                const bool opened = session->camera->startCapture(id, width, height, fps);
+                if (!opened) session->failedAtMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_release);
+                session->state.store(opened ? Session::Running : Session::Failed, std::memory_order_release);
+                // If the preview was let go meanwhile, this thread holds the last reference and
+                // the camera is closed here when the session is destroyed.
+            }).detach();
+        } else {
             return false;
         }
+        session_ = std::move(session);
         key_ = key;
         return true;
 #else
@@ -1160,12 +1187,13 @@ class IdlePreviewSource final {
 
     void stop() {
 #ifdef _WIN32
-        if (window_) window_->stopCapture();
-        if (camera_) camera_->stopCapture();
-        if (spout_) spout_->stopCapture();
-        window_.reset();
-        camera_.reset();
-        spout_.reset();
+        if (session_) {
+            session_->active.store(false, std::memory_order_release);
+            // Still opening: tell it to give up now rather than wait out the 8 seconds.
+            if (session_->camera && session_->state.load(std::memory_order_acquire) == Session::Starting)
+                session_->camera->cancelPendingStart();
+            session_.reset();  // closes the source here, or on the opening thread if that still runs
+        }
 #endif
         key_.clear();
     }
@@ -1173,9 +1201,16 @@ class IdlePreviewSource final {
   private:
     QString key_;
 #ifdef _WIN32
-    std::unique_ptr<video::WindowCapture> window_;
-    std::unique_ptr<video::CameraCapture> camera_;
-    std::unique_ptr<video::SpoutCapture> spout_;
+    struct Session {
+        enum State { Starting, Running, Failed };
+        std::atomic<bool> active{true};
+        std::atomic<int> state{Starting};
+        std::atomic<qint64> failedAtMs{0};
+        std::unique_ptr<video::WindowCapture> window;
+        std::unique_ptr<video::CameraCapture> camera;
+        std::unique_ptr<video::SpoutCapture> spout;
+    };
+    std::shared_ptr<Session> session_;
 #endif
 };
 
@@ -4679,12 +4714,42 @@ void MainWindow::populateCameraFps() {
 void MainWindow::refreshCameraModes(const QString &cameraId) {
     if (!core_ || !cameraResolutionSelect_ || !cameraFpsSelect_) return;
     if (isLive_ || startInProgress_ || stopInProgress_) return;
+    // Fork: reading a camera's modes opens the device and takes about a quarter of a second, longer
+    // for some drivers. It runs on a thread of its own, with its own capture object, so a click in
+    // the camera list does not pause the interface. Only the newest request is applied.
+    const quint64 request = ++cameraModesRequest_;
+    if (cameraId.isEmpty()) {
+        cameraModesPending_ = false;
+        applyCameraModes(cameraId, {});
+        return;
+    }
+    cameraModesPending_ = true;
+    std::thread([self = QPointer<MainWindow>(this), request, cameraId] {
+        QElapsedTimer modesTimer;
+        modesTimer.start();
+        std::vector<versus::video::CameraMode> modes;
+        {
+            versus::video::CameraCapture reader;
+            modes = reader.getModes(cameraId.toStdString());
+        }
+        spdlog::debug("[UI] Camera modes read in {} ms ({} modes)", modesTimer.elapsed(), modes.size());
+        QMetaObject::invokeMethod(qApp, [self, request, cameraId, modes = std::move(modes)]() mutable {
+            if (!self || request != self->cameraModesRequest_) return;
+            self->cameraModesPending_ = false;
+            self->applyCameraModes(cameraId, std::move(modes));
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void MainWindow::applyCameraModes(const QString &cameraId, std::vector<versus::video::CameraMode> modes) {
+    Q_UNUSED(cameraId);
+    if (!cameraResolutionSelect_ || !cameraFpsSelect_) return;
+    if (isLive_ || startInProgress_ || stopInProgress_) return;
     const QString previousSize = cameraResolutionSelect_->currentData().toString();
     // On the largest size: stay on the largest, whatever that now is.
     const bool wasLargest = cameraResolutionSelect_->currentIndex() <= 0;
     const int previousRate = cameraFpsSelect_->currentData().toInt();
-    cameraModes_.clear();
-    if (!cameraId.isEmpty()) cameraModes_ = core_->listCameraModes(cameraId.toStdString());
+    cameraModes_ = std::move(modes);
     {
         const QSignalBlocker blockSize(cameraResolutionSelect_);
         cameraResolutionSelect_->clear();
@@ -7045,7 +7110,9 @@ void MainWindow::updatePreviewSurface() {
     const auto *tabs = findChild<QTabWidget *>("mainTabs");
     const bool onScreen = isVisible() && !isMinimized() && (!tabs || tabs->currentIndex() == 0);
     const bool previewable = mode == "window" || mode == "camera" || mode == "spout";
+    // A camera is opened once its sizes are known, so it is not opened twice.
     const bool wantIdle = enabled && !busy && onScreen && previewable && !selectedWindowId_.isEmpty() &&
+                          !(mode == "camera" && cameraModesPending_) &&
                           !(audioOnlyCheck_ && audioOnlyCheck_->isChecked()) && platform::capabilities().canCapture();
     if (!wantIdle) {
         stopIdlePreview();
@@ -7060,7 +7127,9 @@ void MainWindow::updatePreviewSurface() {
         const QString key = QString("%1|%2|%3|%4").arg(mode, selectedWindowId_, size).arg(fps);
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         const bool recentlyFailed = key == idlePreviewFailedKey_ && nowMs - idlePreviewFailedAtMs_ < 5000;
-        if (idlePreview_ && idlePreview_->key() != key && !recentlyFailed) {
+        // A camera that sent no picture is tried again every 15 seconds, in case its source appears.
+        const bool retryCamera = idlePreview_ && idlePreview_->key() == key && idlePreview_->failedAtLeastAgo(15000);
+        if (idlePreview_ && (idlePreview_->key() != key || retryCamera) && !recentlyFailed) {
             stopIdlePreview();
             if (!idlePreview_->start(key, mode, selectedWindowId_.toStdString(), width > 0 ? width : 1920,
                                      height > 0 ? height : 1080, fps > 0 ? fps : 30)) {

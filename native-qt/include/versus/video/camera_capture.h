@@ -29,6 +29,9 @@ class CameraCapture {
 
     bool startCapture(const std::string &deviceId, int width, int height, int fps);
     void stopCapture();
+    // Fork: ends a startCapture() that is still waiting for the camera's first picture, from another
+    // thread. startCapture() then returns false within about 200 ms instead of after 8 seconds.
+    void cancelPendingStart();
     bool isCapturing() const;
     std::string lastError() const;
 

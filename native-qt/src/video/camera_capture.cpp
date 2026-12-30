@@ -866,6 +866,7 @@ class CameraCapture::Impl {
                       int requestedFps,
                       FrameCallback callback) {
         stopCapture();
+        cancelStart_.store(false, std::memory_order_release);
         if (deviceId.empty()) {
             setLastError("No camera was selected");
             return false;
@@ -910,6 +911,8 @@ class CameraCapture::Impl {
         }
         return initialized;
     }
+
+    void cancelPendingStart() { cancelStart_.store(true, std::memory_order_release); }
 
     void stopCapture() {
         capturing_.store(false, std::memory_order_release);
@@ -1239,6 +1242,10 @@ class CameraCapture::Impl {
                 break;
             }
             if (waitResult == SourceReaderWaitResult::Timeout) {
+                if (!initializationReported && cancelStart_.load(std::memory_order_acquire)) {
+                    failInitialization("Camera start was cancelled");
+                    break;
+                }
                 if (!initializationReported &&
                     std::chrono::steady_clock::now() >= firstFrameDeadline) {
                     failInitialization(
@@ -1484,6 +1491,10 @@ class CameraCapture::Impl {
         while (capturing_.load(std::memory_order_acquire)) {
             CapturedFrame frame;
             if (!sink.wait(frame, std::chrono::milliseconds(200))) {
+                if (!initializationReported && cancelStart_.load(std::memory_order_acquire)) {
+                    failInitialization("Camera start was cancelled");
+                    break;
+                }
                 if (!initializationReported && std::chrono::steady_clock::now() > firstFrameDeadline) {
                     OAFilterState state = State_Stopped;
                     const HRESULT stateHr = control->GetState(0, &state);
@@ -1522,6 +1533,7 @@ class CameraCapture::Impl {
     }
 
     std::atomic<bool> capturing_{false};
+    std::atomic<bool> cancelStart_{false};  // Fork: see cancelPendingStart()
     std::thread captureThread_;
     mutable std::mutex activeSourceMutex_;
     ComPtr<IMFMediaSource> activeSource_;
@@ -1538,6 +1550,7 @@ class CameraCapture::Impl {
     std::vector<WindowInfo> enumerateCameras() { return {}; }
     std::vector<CameraMode> enumerateModes(const std::string &) { return {}; }
     bool startCapture(const std::string &, int, int, int, FrameCallback) { return false; }
+    void cancelPendingStart() {}
     void stopCapture() {}
     bool isCapturing() const { return false; }
     std::string lastError() const { return "Camera capture is only available on Windows"; }
@@ -1566,6 +1579,10 @@ bool CameraCapture::startCapture(const std::string &deviceId, int width, int hei
 
 void CameraCapture::stopCapture() {
     impl_->stopCapture();
+}
+
+void CameraCapture::cancelPendingStart() {
+    impl_->cancelPendingStart();
 }
 
 bool CameraCapture::isCapturing() const {

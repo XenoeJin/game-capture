@@ -238,6 +238,27 @@ All in `native-qt/src/ui/main_window.cpp`; seen in the running app on the Stream
 - Known and left alone: with several viewers the audio bitrate shown is the total over all viewers
   (two viewers at 256 kbps with RED read 1039 kbps).
 
+### Cameras no longer freeze the interface (30 Dec 2026)
+
+A fault of the fork's idle preview, found from the fork's own log after Jin reported a freeze on
+clicking "NDI Webcam Video".
+
+- `CameraCapture::startCapture` waits for the camera's first picture, up to 8 seconds. The idle
+  preview called it on the interface thread, so a camera that sends nothing (an NDI webcam without a
+  source, OBS Virtual Camera while OBS is closed) froze the whole app for 8 seconds, and a stale
+  failure time made it try again half a second later, in a loop.
+- `IdlePreviewSource` now opens a camera on a thread of its own, in a session object that owns the
+  capture. Letting the preview go while it is still opening cancels the wait
+  (`CameraCapture::cancelPendingStart`, new, about 100 ms) and the session closes itself on that
+  thread. A camera that sent no picture is tried again every 15 seconds.
+- Reading a camera's sizes and rates (about 270 ms, `refreshCameraModes`) also runs on a thread of
+  its own with its own capture object; `applyCameraModes` fills the lists when they arrive, and the
+  preview waits for them so the camera is opened once.
+- Measured by asking the window to answer a message every 100 ms: after clicking an NDI webcam
+  with no source the longest answer was 6 ms over 12 s and 0 ms over 26 s that included a failed
+  open and a retry. Before, the log shows 8-second opens back to back. OBS Virtual Camera still
+  previews at 60 fps and goes live.
+
 ### README
 
 - `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The

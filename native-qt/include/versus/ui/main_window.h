@@ -275,6 +275,10 @@ class MainWindow : public QMainWindow {
     uint64_t lastPicturesChanged_ = 0;
     qint64 lastPicturesChangedAtMs_ = 0;
     void refreshCameraModes(const QString &cameraId);
+    // Fork: the camera's modes are read on a thread of their own; this fills the lists when they arrive.
+    void applyCameraModes(const QString &cameraId, std::vector<versus::video::CameraMode> modes);
+    quint64 cameraModesRequest_ = 0;
+    bool cameraModesPending_ = false;
     void populateCameraFps();
     QCheckBox *includeMicrophoneCheck_ = nullptr;
     QComboBox *microphoneDeviceSelect_ = nullptr;
