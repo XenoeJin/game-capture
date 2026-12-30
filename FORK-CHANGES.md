@@ -318,6 +318,32 @@ clicking "NDI Webcam Video".
   stream to a throwaway ID was encoded at 784x470. Not tried with a source larger than the 1080p
   screen here (a real ultrawide game) or with a Spout sender of another shape.
 
+### Six-channel meters per source (31 Dec 2026)
+
+- In six-channel mode the Audio tab had one row of six meters, for the mix. While live it now has
+  three labelled rows: "Computer sound, six channels" under the Computer sound row,
+  "Microphone / input, six channels" under the Microphone / input row, and "Mix, six channels".
+  A source's row shows its six channels after its own level and before the mix, and is shown only
+  when that source is on.
+- Engine: `primaryChannelPeaks_`, `additionalChannelPeaks_`, `getPrimaryChannelPeak`,
+  `getAdditionalChannelPeak` in `versus_app`, filled where each source's level is measured. The UI
+  maps them to the rows the same way as the single meters (with computer sound off, the input is
+  carried as the engine's primary source). `updateChannelMeterRows` in `main_window.cpp`.
+- Seen live on the StreamPC with a two-channel input in six-channel mode: the input's row and the
+  mix row showed channels 1 and 2 at -12 dB and the rest empty; the computer row was shown, empty.
+  Not seen with sound on the computer row, or with a six-channel input: the six-channel virtual
+  cable refused the test tones that day (waveOut errors 11 and 4).
+
+### Stereo sender, viewer asking for six channels (31 Dec 2026, with the Bridge)
+
+Measured for Jin's question to the Bridge. Fork, stereo Opus 256 with RED. A plain stereo viewer
+got "Audio negotiated: Opus + RED" and 521 kbps of sound. A viewer with `stereo=4` got
+"Audio negotiated: disabled" and no sound track at all. `webrtc_client.cpp` (the block ending in
+that log line): VDO.Ninja's `stereo=4` rewrites the Opus answer at payload 111 to
+`multiopus/48000/6`; a sender not configured for six channels accepts neither that nor RED or
+plain Opus on a payload that no longer maps to `opus/48000/2`, so it sends no sound rather than
+stereo that would be decoded as six channels. Original behaviour, unchanged by the fork.
+
 ### README
 
 - `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The

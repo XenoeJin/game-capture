@@ -956,7 +956,8 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
     audioPts100ns_.store(0);
     audioLevelRms_.store(0.0f);
     audioPeak_.store(0.0f);
-    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
+    for (auto *peaks : {&outputChannelPeaks_, &primaryChannelPeaks_, &additionalChannelPeaks_})
+        for (auto &level : *peaks) level.store(0.0f, std::memory_order_relaxed);
     primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
     primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
     additionalAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
@@ -1383,7 +1384,8 @@ void VersusApp::stopCapture() {
     }
     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
     audioPeak_.store(0.0f, std::memory_order_relaxed);
-    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
+    for (auto *peaks : {&outputChannelPeaks_, &primaryChannelPeaks_, &additionalChannelPeaks_})
+        for (auto &level : *peaks) level.store(0.0f, std::memory_order_relaxed);
     primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
     primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
     additionalAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
@@ -1957,6 +1959,25 @@ bool VersusApp::isMicrophoneCaptureActive() const {
 
 float VersusApp::getAudioLevelRms() const {
     return currentAudioMeter(audioLevelRms_, lastMixedAudioChunkMs_);
+}
+
+// Fork: per-channel peaks of one source in six-channel mode, decaying like the mixed ones.
+static void updateSixChannelPeaks(std::array<std::atomic<float>, 6> &meters, const std::vector<float> &samples) {
+    for (size_t ch = 0; ch < meters.size(); ++ch) {
+        float peak = meters[ch].load(std::memory_order_relaxed) * 0.90f;
+        for (size_t i = ch; i < samples.size(); i += 6) peak = std::max(peak, std::abs(samples[i]));
+        meters[ch].store(std::min(peak, 1.0f), std::memory_order_relaxed);
+    }
+}
+
+float VersusApp::getPrimaryChannelPeak(size_t channel) const {
+    if (channel >= primaryChannelPeaks_.size() || audioOutputChannels_.load() != 6) return 0.0f;
+    return currentAudioMeter(primaryChannelPeaks_[channel], lastPrimaryAudioChunkMs_);
+}
+
+float VersusApp::getAdditionalChannelPeak(size_t channel) const {
+    if (channel >= additionalChannelPeaks_.size() || audioOutputChannels_.load() != 6) return 0.0f;
+    return currentAudioMeter(additionalChannelPeaks_[channel], lastAdditionalAudioChunkMs_);
 }
 
 float VersusApp::getOutputChannelPeak(size_t channel) const {
@@ -3551,6 +3572,7 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     }
     applyAudioGain(normalizedSamples, additionalAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, additionalAudioLevelRms_, additionalAudioPeak_);
+    if (channels == 6) updateSixChannelPeaks(additionalChannelPeaks_, normalizedSamples);
     lastAdditionalAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
 
     std::vector<float> standaloneSamples;
@@ -3614,6 +3636,7 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
     }
     applyAudioGain(normalizedSamples, primaryAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, primaryAudioLevelRms_, primaryAudioPeak_);
+    if (channels == 6) updateSixChannelPeaks(primaryChannelPeaks_, normalizedSamples);
     lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
     mixAdditionalAudioInto(normalizedSamples, 48000, channels);
 
@@ -8829,7 +8852,8 @@ void VersusApp::startVideoMaintenanceThread() {
                 if (!microphoneAudioCapture_.IsCapturing()) {
                     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
                     audioPeak_.store(0.0f, std::memory_order_relaxed);
-                    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
+                    for (auto *peaks : {&outputChannelPeaks_, &primaryChannelPeaks_, &additionalChannelPeaks_})
+        for (auto &level : *peaks) level.store(0.0f, std::memory_order_relaxed);
                 }
                 setAudioCaptureWarning("Primary audio stopped. Video continues. Check the selected audio app/output and audio service, then choose Reconnect selected audio.", false);
             }
@@ -8863,7 +8887,8 @@ void VersusApp::startVideoMaintenanceThread() {
                     primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
                     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
                     audioPeak_.store(0.0f, std::memory_order_relaxed);
-                    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
+                    for (auto *peaks : {&outputChannelPeaks_, &primaryChannelPeaks_, &additionalChannelPeaks_})
+        for (auto &level : *peaks) level.store(0.0f, std::memory_order_relaxed);
                 }
                 const std::string message =
                     "Microphone/input stopped. Audio from this input is off. Reconnect or select an input, then stop and start streaming again.";

@@ -4007,14 +4007,14 @@ void MainWindow::setupUI() {
 
     auto *mixedAudioLabel = new QLabel("Mix (what viewers hear)", this);
     mixedAudioLabel->setObjectName("mixedAudioSourceLabel");
-    audioGrid->addWidget(mixedAudioLabel, 3, 0);
-    audioGrid->addWidget(audioLimiterCheck_, 3, 1);
+    audioGrid->addWidget(mixedAudioLabel, 5, 0);
+    audioGrid->addWidget(audioLimiterCheck_, 5, 1);
 
     audioMeter_ = makeAudioMeter("audioMeter");
-    audioGrid->addWidget(audioMeter_, 3, 2);
+    audioGrid->addWidget(audioMeter_, 5, 2);
 
     audioLevelLabel_ = makeLevelLabel("audioLevelLabel");
-    audioGrid->addWidget(audioLevelLabel_, 3, 3);
+    audioGrid->addWidget(audioLevelLabel_, 5, 3);
     connect(audioMeter_, &QProgressBar::valueChanged, barMeter, [this, barMeter](int value) {
         barMeter->setValue(value);
     });
@@ -4037,33 +4037,50 @@ void MainWindow::setupUI() {
     microphoneAudioSourceLabel_ = new QLabel("Mic/input: Off", this);
     microphoneAudioSourceLabel_->setObjectName("microphoneAudioSourceLabel");
     microphoneAudioSourceLabel_->hide();
-    audioGrid->addWidget(microphoneLabel, 2, 0);
-    audioGrid->addWidget(microphoneDeviceSelect_, 2, 1);
+    audioGrid->addWidget(microphoneLabel, 3, 0);
+    audioGrid->addWidget(microphoneDeviceSelect_, 3, 1);
 
     microphoneAudioMeter_ = makeAudioMeter("microphoneAudioMeter");
-    audioGrid->addWidget(microphoneAudioMeter_, 2, 2);
+    audioGrid->addWidget(microphoneAudioMeter_, 3, 2);
 
     microphoneAudioLevelLabel_ = makeLevelLabel("microphoneAudioLevelLabel");
-    audioGrid->addWidget(microphoneAudioLevelLabel_, 2, 3);
-    audioGrid->addWidget(microphoneAudioGainSpin_, 2, 4);
-    audioGrid->addWidget(microphoneMuteButton_, 2, 5);
+    audioGrid->addWidget(microphoneAudioLevelLabel_, 3, 3);
+    audioGrid->addWidget(microphoneAudioGainSpin_, 3, 4);
+    audioGrid->addWidget(microphoneMuteButton_, 3, 5);
 
-    channelMeterRow_ = new QWidget(this);
-    auto *channels = new QHBoxLayout(channelMeterRow_);
-    channels->setContentsMargins(0, 0, 0, 0);
-    for (int i = 0; i < 6; ++i) {
-        channels->addWidget(new QLabel(QString::number(i + 1), channelMeterRow_));
-        auto *meter = channelMeters_[i] = makeAudioMeter(QString("outputChannelMeter%1").arg(i + 1));
-        meter->setRange(0, 60); // set in dB above -60, like the per-input meters
-        meter->setAccessibleName(tr("Mixed output channel %1 peak").arg(i + 1));
-        meter->setAccessibleDescription(tr("Peak level from -60 to 0 dBFS"));
-        meter->setToolTip(tr("Channel %1 after routing, mixing and limiting").arg(i + 1));
-        meter->setRange(0, 60);
-        meter->setMinimumWidth(24);
-        channels->addWidget(meter, 1);
-    }
-    channelMeterRow_->hide();
-    audioGrid->addWidget(channelMeterRow_, 4, 0, 1, 6);
+    // Fork: three rows of six meters in six-channel mode: each source on its own, then the mix.
+    auto makeChannelRow = [this, makeAudioMeter](std::array<QProgressBar *, 6> &meters, const QString &name,
+                                                 const QString &title, const QString &what) {
+        auto *row = new QWidget(this);
+        auto *channels = new QHBoxLayout(row);
+        channels->setContentsMargins(0, 0, 0, 0);
+        auto *titleLabel = new QLabel(title, row);
+        titleLabel->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
+        titleLabel->setFixedWidth(220);  // the same in all three rows, so the six columns line up
+        channels->addWidget(titleLabel);
+        for (int i = 0; i < 6; ++i) {
+            channels->addWidget(new QLabel(QString::number(i + 1), row));
+            auto *meter = meters[i] = makeAudioMeter(QString("%1%2").arg(name).arg(i + 1));
+            meter->setRange(0, 60); // set in dB above -60, like the per-input meters
+            meter->setAccessibleName(tr("%1 channel %2 peak").arg(title).arg(i + 1));
+            meter->setAccessibleDescription(tr("Peak level from -60 to 0 dBFS"));
+            meter->setToolTip(tr("Channel %1: %2").arg(i + 1).arg(what));
+            meter->setMinimumWidth(24);
+            channels->addWidget(meter, 1);
+        }
+        row->hide();
+        return row;
+    };
+    primaryChannelRow_ = makeChannelRow(primaryChannelMeters_, "primaryChannelMeter", tr("Computer sound, six channels"),
+                                        tr("computer sound after its level, before mixing"));
+    microphoneChannelRow_ = makeChannelRow(microphoneChannelMeters_, "microphoneChannelMeter",
+                                           tr("Microphone / input, six channels"),
+                                           tr("microphone / input after routing and its level, before mixing"));
+    channelMeterRow_ = makeChannelRow(channelMeters_, "outputChannelMeter", tr("Mix, six channels"),
+                                      tr("after routing, mixing and limiting"));
+    audioGrid->addWidget(primaryChannelRow_, 2, 0, 1, 6);
+    audioGrid->addWidget(microphoneChannelRow_, 4, 0, 1, 6);
+    audioGrid->addWidget(channelMeterRow_, 6, 0, 1, 6);
     audioGrid->setColumnStretch(1, 5);
     audioGrid->setColumnStretch(2, 3);
     audioGrid->setColumnMinimumWidth(4, 90);
@@ -6811,14 +6828,7 @@ void MainWindow::onStatsTimer() {
         }
 
         updateAudioMeter(audioMeter_, audioLevelLabel_, core_->getAudioLevelRms(), core_->getAudioPeak());
-        const bool sixChannels = audioChannelsSelect_->currentData().toInt() == 6 && !chunkcastSelected();
-        channelMeterRow_->setVisible(sixChannels);
-        if (sixChannels) {
-            for (size_t i = 0; i < channelMeters_.size(); ++i) {
-                const float peak = std::clamp(core_->getOutputChannelPeak(i), .001f, 1.f);
-                channelMeters_[i]->setValue(int(60 + 20 * std::log10(peak)));
-            }
-        }
+        updateChannelMeterRows();
         // Fork: the engine has a "primary" and an "additional" source. With
         // computer sound off, the input is carried as the primary one, so its
         // level belongs on the microphone / input row, not the computer row.
@@ -6849,6 +6859,33 @@ void MainWindow::onStatsTimer() {
     } else {
         resetOperatorHealthUi();
     }
+}
+
+// Fork: the six-channel meter rows. Each source's row shows its own six channels before the mix;
+// the last row is the mix that is sent. The engine calls its sources "primary" and "additional":
+// with computer sound on, the microphone is the additional one, otherwise it is carried as primary.
+void MainWindow::updateChannelMeterRows() {
+    if (!channelMeterRow_ || !core_ || !audioChannelsSelect_) return;
+    const bool six = isLive_ && audioChannelsSelect_->currentData().toInt() == 6 && !chunkcastSelected();
+    const QString mode = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
+    const bool computer = mode == "selected-window" || mode == "default-output" || mode == "communications-output";
+    const bool input = microphoneDeviceSelect_ && microphoneDeviceSelect_->currentData().toString() != "none";
+    const bool additional = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
+    const bool microphoneRow = computer ? additional : input;
+    channelMeterRow_->setVisible(six);
+    primaryChannelRow_->setVisible(six && computer);
+    microphoneChannelRow_->setVisible(six && microphoneRow);
+    if (!six) return;
+    auto show = [](std::array<QProgressBar *, 6> &meters, const std::function<float(size_t)> &peakOf) {
+        for (size_t i = 0; i < meters.size(); ++i)
+            meters[i]->setValue(int(60 + 20 * std::log10(std::clamp(peakOf(i), .001f, 1.f))));
+    };
+    show(channelMeters_, [this](size_t i) { return core_->getOutputChannelPeak(i); });
+    if (computer) show(primaryChannelMeters_, [this](size_t i) { return core_->getPrimaryChannelPeak(i); });
+    if (microphoneRow)
+        show(microphoneChannelMeters_, [this, computer](size_t i) {
+            return computer ? core_->getAdditionalChannelPeak(i) : core_->getPrimaryChannelPeak(i);
+        });
 }
 
 void MainWindow::onBitratePresetChanged(int) {
@@ -7199,12 +7236,7 @@ void MainWindow::updateIdleMeters() {
                 inputRoutingPanel_->showLiveLevels(inputPeaks, inputCount);
             }
             // The six per-channel meters too, so a short sound on one channel is not missed.
-            if (channelMeterRow_ && channelMeterRow_->isVisible()) {
-                for (size_t i = 0; i < channelMeters_.size(); ++i) {
-                    const float peak = std::clamp(core_->getOutputChannelPeak(i), .001f, 1.f);
-                    channelMeters_[i]->setValue(int(60 + 20 * std::log10(peak)));
-                }
-            }
+            if (channelMeterRow_ && channelMeterRow_->isVisible()) updateChannelMeterRows();
             if (computerRow) {
                 updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_,
                                  core_->getPrimaryAudioLevelRms(), core_->getPrimaryAudioPeak());
@@ -7860,7 +7892,8 @@ void MainWindow::resetOperatorHealthUi() {
         microphoneAudioSourceLabel_->setText(microphoneSourceSummaryText());
     }
 
-    if (channelMeterRow_) channelMeterRow_->hide();
+    for (auto *row : {channelMeterRow_, primaryChannelRow_, microphoneChannelRow_})
+        if (row) row->hide();
 #ifndef _WIN32
     updateAudioMeter(audioMeter_, audioLevelLabel_, 0.0f, 0.0f);
     updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, 0.0f, 0.0f);

@@ -267,6 +267,9 @@ class VersusApp {
     float getAudioLevelRms() const;
     float getAudioPeak() const;
     float getOutputChannelPeak(size_t channel) const;
+    // Fork: in six-channel mode, each source's own six channels after its gain and before the mix.
+    float getPrimaryChannelPeak(size_t channel) const;
+    float getAdditionalChannelPeak(size_t channel) const;
     float getPrimaryAudioLevelRms() const;
     float getPrimaryAudioPeak() const;
     float getAdditionalAudioLevelRms() const;
@@ -630,6 +633,8 @@ class VersusApp {
     std::atomic<float> audioLevelRms_{0.0f};
     std::atomic<float> audioPeak_{0.0f};
     std::array<std::atomic<float>, 6> outputChannelPeaks_{};
+    std::array<std::atomic<float>, 6> primaryChannelPeaks_{};     // Fork
+    std::array<std::atomic<float>, 6> additionalChannelPeaks_{};  // Fork
     std::atomic<float> primaryAudioLevelRms_{0.0f};
     std::atomic<float> primaryAudioPeak_{0.0f};
     std::atomic<float> additionalAudioLevelRms_{0.0f};

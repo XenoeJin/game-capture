@@ -312,6 +312,12 @@ class MainWindow : public QMainWindow {
     QLabel *audioLevelLabel_ = nullptr;
     QProgressBar *audioMeter_ = nullptr;
     QWidget *channelMeterRow_ = nullptr;
+    // Fork: in six-channel mode each source has its own row of six meters, above the mix's.
+    QWidget *primaryChannelRow_ = nullptr;
+    QWidget *microphoneChannelRow_ = nullptr;
+    std::array<QProgressBar *, 6> primaryChannelMeters_{};
+    std::array<QProgressBar *, 6> microphoneChannelMeters_{};
+    void updateChannelMeterRows();
     std::array<QProgressBar *, 6> channelMeters_{};
     QLabel *primaryAudioSourceLabel_ = nullptr;
     QProgressBar *primaryAudioMeter_ = nullptr;
