@@ -2567,17 +2567,15 @@ void MainWindow::setupUI() {
         connect(toggle, &QToolButton::toggled, body, [toggle, body](bool open) {
             toggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
             body->setVisible(open);
-            // Fork: settle the page's new height now, so it is painted once in its final layout
-            // instead of first squeezed into the old height.
+            // Fork: settle the page's new height, then bring what was just opened into view; it
+            // usually opens below the visible part.
             QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
             QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
-            // Bring what was just opened into view; it usually opens below the visible part.
             if (!open) return;
             QScrollArea *scroll = nullptr;
             for (QWidget *w = body->parentWidget(); w && !scroll; w = w->parentWidget())
                 scroll = qobject_cast<QScrollArea *>(w);
-            if (!scroll) return;
-            scroll->ensureWidgetVisible(body, 0, 12);
+            if (scroll) scroll->ensureWidgetVisible(body, 0, 12);
         });
         pageLayout->addWidget(toggle);
         pageLayout->addWidget(body);

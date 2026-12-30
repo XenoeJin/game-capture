@@ -784,6 +784,10 @@ int main(int argc, char *argv[]) {
     surfaceFormat.setColorSpace(QColorSpace::SRgb);
     QSurfaceFormat::setDefaultFormat(surfaceFormat);
 #endif
+    // Fork: the live preview is a native window. Without this, Qt turns every other widget into a
+    // native window as well (252 of them), and Windows then moves their pixels on screen before
+    // Qt repaints, which shows as a flicker whenever a page's layout changes.
+    QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     QApplication app(argc, argv);
     // Fork: one window per user. Starting the app again brings the running
     // one back (also from the tray) instead of opening a second copy. Test

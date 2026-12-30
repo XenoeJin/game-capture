@@ -216,8 +216,14 @@ All in `native-qt/src/ui/main_window.cpp`; seen in the running app on the Stream
   when more connections exist than take video; Statistics reads "Connected" and "Watching
   (receiving video / audio)". The "(M connected)" form was not seen live.
 - **Opening a collapsed group no longer shifts the page sideways.** Each tab's scroll bar space is
-  always reserved, and the opened group is scrolled into view. A redraw flicker of about 40 ms while
-  the group opens remains; forcing the layout or the repaint did not remove it.
+  always reserved, and the opened group is scrolled into view.
+- **Only the preview is a native window** (`src/main.cpp`, `AA_DontCreateNativeWidgetSiblings`). The
+  live preview is a native window for Direct3D; Qt's default then made every other widget native
+  too: 252 child windows in the fork against 0 in the unchanged 0.2.71, with the preview on or off.
+  Windows moves a child window's pixels at once and Qt repaints later, so any layout change showed
+  a half-moved page for about 40 ms (seen when a collapsed group opened). Now 1 child window, and
+  ten frames grabbed around the click show the final picture from the first one. Preview checked
+  idle and live at 60 fps afterwards.
 - Known and left alone: with several viewers the audio bitrate shown is the total over all viewers
   (two viewers at 256 kbps with RED read 1039 kbps).
 
