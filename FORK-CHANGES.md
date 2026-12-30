@@ -174,7 +174,14 @@ have to be re-applied by hand on the original layout. The parts:
   candidate type; "STUN" read as if a server carried the stream, which it does not. It now shows
   "Direct (same network)" for HOST, "Direct" for STUN, "Relay server (not direct)" for TURN/RELAY,
   "Checking..." for UNKNOWN and "No viewers" for no peers. The diagnostics keep the technical
-  names. `updateOperatorHealthUi` in `main_window.cpp`. Not yet looked at during a live stream.
+  names. `updateOperatorHealthUi` in `main_window.cpp`.
+- **Same network decided by the viewer's address** (`2d96add`). A browser hides its host address,
+  so a viewer on the same computer or network is learnt as peer-reflexive and read "Direct" (found
+  by the G16 laptop on `a242bac`). `WebRtcClient::selectedRemoteIsLocal` and `isLocalNetworkAddress`
+  (loopback, private, link-local; unit test in `test_webrtc_client.cpp`); `ConnectionHealth::candidateLocal`
+  is true when no viewer is relayed and every viewer's address is local. Seen live on the StreamPC:
+  a browser viewer on the same PC reads "Direct (same network)", adding a viewer from another
+  network changes the line to "Direct", and it returns when that viewer leaves.
   The same commit makes the fork's uninstall page say that a running fork is closed.
 - **Your own presets as buttons** (`a242bac`). The original's saved profiles (Profiles menu) also
   appear as buttons beside the two built-in presets, with "Save as preset...". Right-click a
