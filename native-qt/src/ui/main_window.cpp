@@ -826,6 +826,7 @@ class InputRoutingPanel final : public QGroupBox {
     void populate(QComboBox *input, int selected) {
         const QSignalBlocker block(input);
         input->clear();
+        input->setMaxVisibleItems(24); // a 20-input interface fits without scrolling
         input->addItem("None (silent)", 0);
         const int count = knownChannels_ > 0 ? std::min(256, knownChannels_) : 32;
         for (int channel = 1; channel <= count; ++channel) {
@@ -3541,10 +3542,9 @@ void MainWindow::setupUI() {
             remoteControlTokenInput_->setEnabled(checked);
         }
         setSensitiveRevealEnabled(remoteControlTokenInput_, remoteControlTokenRevealButton_, checked, "control token");
-        // Fork: show the token row only when remote control is on.
-        setFormRowVisible(advancedForm_, remoteControlTokenInput_, checked);
+        // Fork: the token row is always shown and only greyed out while remote control is off.
+        // Showing and hiding it changed the page's height, which made the tab jump.
     });
-    setFormRowVisible(advancedForm_, remoteControlTokenInput_, false);
 
     encoderSelect_ = new QComboBox(this);
     encoderSelect_->setObjectName("encoderSelect");
@@ -3949,8 +3949,13 @@ void MainWindow::setupUI() {
     shareLabel_ = new QLabel("", this);
     shareLabel_->setObjectName("shareLinkLabel");
     shareLabel_->setAlignment(Qt::AlignCenter);
-    shareLabel_->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    // Fork: the link can be clicked but not selected, because the shown text carries invisible
+    // break points (see updateShareLink); "Copy view link" copies the real link.
+    shareLabel_->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
     shareLabel_->setWordWrap(true);
+    // A long link must wrap inside the column, never widen the page into a sideways scroll.
+    shareLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    shareLabel_->setMinimumWidth(0);
     shareLabel_->setOpenExternalLinks(true);
     shareLabel_->setCursor(Qt::PointingHandCursor);
     sendColumn->addWidget(shareLabel_);
@@ -4229,7 +4234,7 @@ void MainWindow::setupUI() {
     centralLayout->addWidget(bottomBar);
     setCentralWidget(central);
     resize(1120, 820);
-    setMinimumSize(900, 600);
+    setMinimumSize(1060, 600);  // Fork: narrower than this cuts off the bottom bar's buttons
 
 }
 
@@ -6094,9 +6099,14 @@ void MainWindow::updateShareLink() {
     if (displayedLink_ == link && !link.isEmpty()) return;
     displayedLink_ = link;
     const QString escaped = link.toHtmlEscaped();
+    // Fork: a link has no spaces, so it could only wrap at "?". Zero-width break points after
+    // each "&" and "/" let it wrap to the column's width. The href keeps the real link.
+    QString shown = escaped;
+    shown.replace(QStringLiteral("&amp;"), QStringLiteral("&amp;&#8203;"));
+    shown.replace(QStringLiteral("/"), QStringLiteral("/&#8203;"));
     shareLabel_->setText(link.isEmpty() ? QString() :
         QString("<a href=\"%1\" style=\"color: %2; text-decoration: underline;\">%3</a>")
-            .arg(escaped, COLOR_ACCENT, chunkcastSelected() ? QString("Chunkcast viewer link") : escaped));
+            .arg(escaped, COLOR_ACCENT, chunkcastSelected() ? QString("Chunkcast viewer link") : shown));
     shareLabel_->setTextFormat(Qt::RichText);
     for (auto *button : {copyShareLinkButton_, openShareLinkButton_})
         button->setEnabled(!link.isEmpty());
@@ -8245,6 +8255,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             buttonHeight = std::max(buttonHeight, button->sizeHint().height());
         }
         for (auto *button : box.buttons()) button->setFixedSize(buttonWidth, buttonHeight);
+        // The app's focus ring is dark, which on this dark panel makes the focused button look
+        // smaller than the others. A light ring keeps all three the same visible size.
+        box.setStyleSheet("QPushButton:focus { border: 2px solid #ffffff; padding: 7px 15px; }");
         box.setDefaultButton(cancelButton);
         box.setEscapeButton(cancelButton);
         box.exec();

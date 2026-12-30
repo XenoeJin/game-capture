@@ -188,6 +188,23 @@ have to be re-applied by hand on the original layout. The parts:
   settings only, never the source, microphone or destination. The first four have buttons; all
   are in the menu. `main_window.cpp`, `main_window.h`. Upstream-suitable as a small addition.
 
+### Small interface fixes (30 Dec 2026, evening)
+
+All in `native-qt/src/ui/main_window.cpp`; seen in the running app on the StreamPC.
+
+- **Routing dropdown shows up to 24 rows**, so a 20-input interface fits without scrolling. Not seen
+  with a real many-input interface here; the same setting is used for the device list.
+- **Quit prompt:** the focused button's dark outline made it look smaller than the other two. The
+  prompt uses a light outline; all three measure 148 x 34.
+- **Remote control token row is always shown**, greyed out until the box is ticked (as the original
+  does). Showing and hiding it changed the page's height and made the Network tab jump: ten frames
+  around the click were all identical after the change, three different ones before.
+- **View link wraps inside its column.** A long link (room, password and options) had no place to
+  wrap and widened the Stream tab into a sideways scroll. The shown text has invisible break points
+  after each "&" and "/"; the link can be clicked but no longer selected, and "Copy view link" copies
+  the real one. Checked live with a 120-character link at 1120 x 860.
+- **Minimum window width 1060** (was 900), below which the bottom bar's buttons were cut off.
+
 ### README
 
 - `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The
