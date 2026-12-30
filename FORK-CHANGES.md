@@ -188,6 +188,12 @@ have to be re-applied by hand on the original layout. The parts:
   settings only, never the source, microphone or destination. The first four have buttons; all
   are in the menu. `main_window.cpp`, `main_window.h`. Upstream-suitable as a small addition.
 
+### README
+
+- `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The
+  original's download table, macOS and Linux sections and screenshots are gone. When moving to a new
+  official version this file will conflict; keep the fork's.
+
 ## Known gaps
 
 - vMix camera behaviour while vMix is running, and when it closes or changes size mid-stream.
