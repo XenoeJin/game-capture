@@ -299,6 +299,20 @@ clicking "NDI Webcam Video".
 - Seen live in a room with two scene viewers and a director: 11121 kbps per viewer, 24515 total
   (set: 12000); sound 521 per viewer, 1564 total (set: 256, sent twice by RED); three rows.
 
+### Match Source resolution (31 Dec 2026)
+
+- The Resolution list has "Match Source". The output keeps the shape of the selected window or
+  Spout sender and is scaled so its short side is at most 1080, never enlarged, with even numbers
+  inside the encoder's limits: a 3440x1440 game is sent as 2580x1080 instead of 1920x1080 with
+  black bars. A line under the box says what is being sent.
+- It is a mode, saved as `video/matchSource`: the size follows the source when another one is
+  selected and is re-read at go-live. Picking another size, typing one, or applying a preset turns
+  it off. The box itself always holds a plain size, so everything that reads it is unchanged.
+  `setMatchSource`, `applyMatchSource` in `main_window.cpp`.
+- A camera is not affected; it has its own size list.
+- Seen on the StreamPC with a 784x471 window: the box read 784x470, and a stream to a throwaway ID
+  was encoded at 784x470. Not tried with a real ultrawide game or a Spout sender of another shape.
+
 ### README
 
 - `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The

@@ -1963,6 +1963,11 @@ void MainWindow::loadPersistedSettings() {
     restoreComboByData(resolutionSelect_, savedResolution.isEmpty() ? QString("1280x720") : savedResolution);
     if (resolutionSelect_)
         resolutionSelect_->setEditText(savedResolution.isEmpty() ? QString("1280x720") : savedResolution);
+    if (resolutionSelect_) {
+        const bool match = settings.value("video/matchSource", false).toBool();
+        resolutionSelect_->setProperty("matchSource", match);
+        if (matchSourceNote_ && !match) matchSourceNote_->setVisible(false);
+    }
     restoreComboByData(fpsSelect_, settings.value("video/fps", versus::defaults::VideoFps));
     restoreComboByData(
         cameraResolutionSelect_,
@@ -2142,6 +2147,7 @@ void MainWindow::savePersistedSettings() {
     const auto resolution = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QString("1280x720"));
     // Do not replace the last valid setting while a custom value is incomplete.
     if (!resolution.isEmpty()) settings.setValue("video/resolution", resolution);
+    settings.setValue("video/matchSource", resolutionSelect_ && resolutionSelect_->property("matchSource").toBool());
     settings.setValue("video/fps", fpsSelect_ ? fpsSelect_->currentData().toInt() : versus::defaults::VideoFps);
     settings.setValue("camera/resolution", cameraResolutionSelect_ ? cameraResolutionSelect_->currentData().toString() : QString("1920x1080"));
     settings.setValue("camera/fps", cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : 30);
@@ -3310,6 +3316,7 @@ void MainWindow::setupUI() {
     resolutionSelect_->lineEdit()->setMaxLength(24);
     resolutionSelect_->lineEdit()->setAccessibleName("Custom stream resolution");
     resolutionSelect_->setToolTip("Choose a preset or type width x height, such as 2560x1440 or 3440x1440. Use even dimensions: width 160–3840, height 90–2160. Higher resolutions need more encoder capacity.");
+    resolutionSelect_->addItem("Match Source", QVariant("source"));  // Fork: see applyMatchSource
     resolutionSelect_->addItem("3840x2160", QVariant("3840x2160"));
     resolutionSelect_->addItem("2560x1440", QVariant("2560x1440"));
     resolutionSelect_->addItem("1920x1080", QVariant("1920x1080"));
@@ -3319,7 +3326,19 @@ void MainWindow::setupUI() {
     resolutionSelect_->addItem("720x1280", QVariant("720x1280"));
     resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1280x720"));
     installComboWheelGuard(resolutionSelect_);
-    addHelpRow(pictureForm, "Resolution", resolutionSelect_, "Size of the picture sent to viewers. Pick a preset or type width x height, for example 2560x1440.");
+    addHelpRow(pictureForm, "Resolution", resolutionSelect_, "Size of the picture sent to viewers. Pick a preset or type width x height, for example 2560x1440. Match Source keeps the shape of the selected window or sender.");
+    matchSourceNote_ = new QLabel(this);
+    matchSourceNote_->setObjectName("matchSourceNote");
+    matchSourceNote_->setWordWrap(true);
+    matchSourceNote_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_ACCENT));
+    matchSourceNote_->setVisible(false);
+    pictureForm->addRow(QString(), matchSourceNote_);
+    connect(resolutionSelect_, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
+        const bool match = resolutionSelect_->itemData(index).toString() == "source";
+        setMatchSource(match);
+        if (match) applyMatchSource(true);
+    });
+    connect(resolutionSelect_->lineEdit(), &QLineEdit::textEdited, this, [this] { setMatchSource(false); });
 
     fpsSelect_ = new QComboBox(this);
     fpsSelect_->setObjectName("fpsSelect");
@@ -4287,6 +4306,7 @@ void MainWindow::setupUI() {
                 return;
             }
             restoreComboByData(outputSelect_, "vdo");
+            setMatchSource(false);
             restoreComboByData(resolutionSelect_, "1920x1080");
             restoreComboByData(fpsSelect_, 60);
             restoreComboByData(bitrateSelect_, 12000);
@@ -4725,6 +4745,55 @@ void MainWindow::populateCameraFps() {
 
 // Fork: read what the selected camera offers and list only that, instead of a
 // fixed list the camera may not support.
+void MainWindow::setMatchSource(bool on) {
+    if (!resolutionSelect_ || resolutionSelect_->property("matchSource").toBool() == on) return;
+    resolutionSelect_->setProperty("matchSource", on);
+    if (!on && matchSourceNote_) matchSourceNote_->setVisible(false);
+    if (!loadingPersistedSettings_) savePersistedSettings();
+}
+
+void MainWindow::applyMatchSource(bool announce) {
+    if (!resolutionSelect_ || !resolutionSelect_->property("matchSource").toBool() || !sourceModeSelect_ || !core_) return;
+    if (isLive_ || stopInProgress_) return;  // the size is fixed while a stream runs
+    const QString mode = sourceModeSelect_->currentData().toString();
+    int sourceWidth = 0, sourceHeight = 0;
+    if (!selectedWindowId_.isEmpty()) {
+        const std::string id = selectedWindowId_.toStdString();
+        const auto sources = mode == "spout" ? spoutSenders_
+            : mode == "window" ? core_->listWindows() : std::vector<versus::video::WindowInfo>{};
+        for (const auto &source : sources)
+            if (source.id == id) { sourceWidth = source.width; sourceHeight = source.height; break; }
+    }
+    // Never leave the words "Match Source" in the box: everything else reads a size from it.
+    const QString current = canonicalResolution(resolutionSelect_->currentText());
+    const QString fallback = !current.isEmpty() ? current
+        : canonicalResolution(makeUiSettings().value("video/resolution", "1920x1080").toString());
+    QString size = fallback.isEmpty() ? QStringLiteral("1920x1080") : fallback;
+    QString note;
+    if (sourceWidth >= 160 && sourceHeight >= 90) {
+        // Same shape, short side at most 1080, never enlarged, inside the encoder's limits, even numbers.
+        double scale = std::min(1.0, 1080.0 / std::min(sourceWidth, sourceHeight));
+        scale = std::min({scale, 3840.0 / sourceWidth, 2160.0 / sourceHeight});
+        const int width = std::clamp(int(std::lround(sourceWidth * scale)) & ~1, 160, 3840);
+        const int height = std::clamp(int(std::lround(sourceHeight * scale)) & ~1, 90, 2160);
+        size = QString("%1x%2").arg(width).arg(height);
+        note = width == sourceWidth && height == sourceHeight
+            ? QString("Match Source: sending the source's own size, %1.").arg(size)
+            : QString("Match Source: the source is %1x%2 and is sent as %3.").arg(sourceWidth).arg(sourceHeight).arg(size);
+    } else {
+        note = mode == "camera"
+            ? QStringLiteral("Match Source: a camera uses its own size above.")
+            : QStringLiteral("Match Source: select a window or sender on the Stream tab; using %1 until then.").arg(size);
+    }
+    resolutionSelect_->setCurrentIndex(resolutionSelect_->findData(size));  // -1 for a size not in the list
+    if (resolutionSelect_->currentText() != size) resolutionSelect_->setEditText(size);
+    if (matchSourceNote_) {
+        matchSourceNote_->setText(note);
+        matchSourceNote_->setVisible(true);
+    }
+    if (announce) updateStatus(note, "idle");
+}
+
 void MainWindow::refreshCameraModes(const QString &cameraId) {
     if (!core_ || !cameraResolutionSelect_ || !cameraFpsSelect_) return;
     if (isLive_ || startInProgress_ || stopInProgress_) return;
@@ -4837,6 +4906,7 @@ void MainWindow::onWindowSelected(const QString &windowId) {
             savePersistedSettings();
         }
     }
+    applyMatchSource();
     refreshSelectedWindowPreview();
     updateGoLiveButton();
 #ifdef __linux__
@@ -5355,6 +5425,7 @@ void MainWindow::applyStreamProfile(const QVariantMap &values, const QString &na
     const auto resolution = canonicalResolution(values.value("resolution").toString());
     if (resolution.isEmpty()) return;
     loadingPersistedSettings_ = true;
+    setMatchSource(false);
     restoreComboByData(resolutionSelect_, resolution);
     resolutionSelect_->setEditText(resolution);
     for (auto *box : c.choices) restoreComboByData(box, values.value(box->objectName()));
@@ -5757,6 +5828,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const QString sourceModeValue = sourceModeSelect_
             ? sourceModeSelect_->currentData().toString()
             : QString("window");
+        applyMatchSource();  // Fork: the window may have changed size since it was selected
         const bool cameraMode = sourceModeValue == "camera";
         const QComboBox *activeResolutionSelect =
             cameraMode && cameraResolutionSelect_
@@ -7208,7 +7280,7 @@ void MainWindow::updatePreviewSurface() {
     } else {
         const bool camera = mode == "camera";
         const QString size = camera && cameraResolutionSelect_ ? cameraResolutionSelect_->currentData().toString()
-                                                               : resolutionSelect_->currentData().toString();
+                                                               : canonicalResolution(resolutionSelect_->currentText());
         const int fps = camera && cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : fpsSelect_->currentData().toInt();
         const QStringList parts = size.split('x');
         const int width = parts.size() == 2 ? parts[0].toInt() : 1920;

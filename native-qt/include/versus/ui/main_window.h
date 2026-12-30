@@ -275,6 +275,11 @@ class MainWindow : public QMainWindow {
     uint64_t lastPicturesChanged_ = 0;
     qint64 lastPicturesChangedAtMs_ = 0;
     void refreshCameraModes(const QString &cameraId);
+    // Fork: "Match Source" in the Resolution list keeps the output the same shape as the selected
+    // window or Spout sender, scaled so its short side is at most 1080.
+    void setMatchSource(bool on);
+    void applyMatchSource(bool announce = false);
+    QLabel *matchSourceNote_ = nullptr;
     // Fork: the camera's modes are read on a thread of their own; this fills the lists when they arrive.
     void applyCameraModes(const QString &cameraId, std::vector<versus::video::CameraMode> modes);
     quint64 cameraModesRequest_ = 0;
