@@ -232,7 +232,9 @@ static void fitWindowToStreamTab(QWidget *window, int attempts = 20) {
     if (const QScreen *screen = window->screen()) {
         const QRect free = screen->availableGeometry();
         const int frame = window->frameGeometry().height() - window->height();
-        height = std::min(height, free.height() - frame);
+        // Stay a little short of the full height: a window that fills it exactly comes back
+        // maximised the next time its saved geometry is restored.
+        height = std::min(height, free.height() - frame - 32);
         if (height > window->height()) {
             window->resize(window->width(), height);
             // Keep the taller window on the screen.
@@ -4289,7 +4291,12 @@ void MainWindow::setupUI() {
     resize(1120, 820);
     setMinimumSize(1060, 600);  // Fork: narrower than this cuts off the bottom bar's buttons
     QTimer::singleShot(0, this, [this] {
-        if (!property("forkGeometryRestored").toBool()) fitWindowToStreamTab(this);
+        // A window size saved by an earlier build is grown once as well: at the old 820 the Stream
+        // tab was a few pixels too tall and always showed a scroll bar. After that the user's size wins.
+        QSettings settings = makeUiSettings();
+        const bool grownOnce = settings.value("window/tallDefaultApplied", false).toBool();
+        if (!property("forkGeometryRestored").toBool() || !grownOnce) fitWindowToStreamTab(this);
+        settings.setValue("window/tallDefaultApplied", true);
     });
 
 }
@@ -4737,6 +4744,13 @@ void MainWindow::refreshCameraModes(const QString &cameraId) {
 void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
     if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera") refreshCameraModes(windowId);
+    // Fork: remember the chosen camera, so it is selected again at the next start (see the camera
+    // list in refreshWindowList). Without it the preview was empty after every restart.
+    if (!windowId.isEmpty() && sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera" &&
+        !loadingPersistedSettings_) {
+        QSettings settings = makeUiSettings();
+        if (settings.value("camera/device").toString() != windowId) settings.setValue("camera/device", windowId);
+    }
     if (!windowId.isEmpty() && sourceModeSelect_->currentData().toString() == "spout") {
         restoreSpoutSelection_ = false;
         if (windowId != preferredSpoutSender_) {
@@ -4870,6 +4884,16 @@ void MainWindow::refreshWindowList() {
 #endif
             auto cameras = core_->listCameras();
             windowListWidget_->setWindowList(cameras);
+            // Fork: pick the last-used camera again when it is listed, nothing is selected and the
+            // app is idle. Never a different camera in its place.
+            if (selectedWindowId_.isEmpty() && !isLive_ && !startInProgress_ && !stopInProgress_) {
+                const QString lastCamera = makeUiSettings().value("camera/device").toString();
+                const bool listed = !lastCamera.isEmpty() && std::any_of(cameras.begin(), cameras.end(),
+                    [&lastCamera](const versus::video::WindowInfo &camera) {
+                        return QString::fromStdString(camera.id) == lastCamera;
+                    });
+                if (listed) windowListWidget_->selectWindowId(lastCamera);
+            }
             if (selectedWindowId_.isEmpty()
 #ifdef __linux__
                 && !statusIsError_

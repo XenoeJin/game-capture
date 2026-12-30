@@ -224,10 +224,15 @@ All in `native-qt/src/ui/main_window.cpp`; seen in the running app on the Stream
   a half-moved page for about 40 ms (seen when a collapsed group opened). Now 1 child window, and
   ten frames grabbed around the click show the final picture from the first one. Preview checked
   idle and live at 60 fps afterwards.
-- **Starting window is 1120 x 1000**, limited to the screen's free height (was 820), on a fresh
-  start and after "Reset to Defaults". At 820 the Stream tab needed scrolling once a source was
-  chosen and the stream was live. A saved window size still wins. Seen live with a two-line view
-  link on a 1080p screen: whole tab visible.
+- **Starting window is taller** (was 1120 x 820): 1000 high, or 32 px short of the screen's free
+  height if that is less (969 on a 1080p screen). On a fresh start, after "Reset to Defaults", and
+  once for a size saved by an earlier build (`window/tallDefaultApplied`); after that the user's
+  size wins. At 820 the Stream tab was 5 px too tall and always showed a scroll bar. A window grown
+  to exactly the full free height came back maximised at the next start, hence the 32 px. Seen on
+  the StreamPC: old size grows once, a hand-set size is kept, nothing to scroll while live.
+- **The chosen camera is remembered** (`camera/device`) and selected again at the next start when
+  it is listed and the app is idle, as the Spout sender already was. Without it the preview was
+  empty and Go live disabled after every restart. Seen with the OBS Virtual Camera.
 - **The scroll bar is invisible while there is nothing to scroll.** Its space stays reserved (see
   above), so pages do not shift when it appears.
 - Known and left alone: with several viewers the audio bitrate shown is the total over all viewers
