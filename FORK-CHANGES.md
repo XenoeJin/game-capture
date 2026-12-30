@@ -224,6 +224,12 @@ All in `native-qt/src/ui/main_window.cpp`; seen in the running app on the Stream
   a half-moved page for about 40 ms (seen when a collapsed group opened). Now 1 child window, and
   ten frames grabbed around the click show the final picture from the first one. Preview checked
   idle and live at 60 fps afterwards.
+- **Starting window is 1120 x 1000**, limited to the screen's free height (was 820), on a fresh
+  start and after "Reset to Defaults". At 820 the Stream tab needed scrolling once a source was
+  chosen and the stream was live. A saved window size still wins. Seen live with a two-line view
+  link on a 1080p screen: whole tab visible.
+- **The scroll bar is invisible while there is nothing to scroll.** Its space stays reserved (see
+  above), so pages do not shift when it appears.
 - Known and left alone: with several viewers the audio bitrate shown is the total over all viewers
   (two viewers at 256 kbps with RED read 1039 kbps).
 

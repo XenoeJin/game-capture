@@ -50,6 +50,7 @@
 #include <QFrame>
 #include <QGroupBox>
 #include <QGuiApplication>
+#include <QScreen>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -214,6 +215,30 @@ static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
     for (QWidget *w = field->parentWidget(); w; w = w->parentWidget()) {
         auto *other = qobject_cast<QFormLayout *>(w->layout());
         if (other && other != form && setFormRowVisibleIn(other, field, visible)) return;
+    }
+}
+
+// Fork: the starting window is tall enough for the whole Stream tab once a source is chosen and
+// the stream is live (larger preview, view link), which is about 1000 px; limited to the screen's
+// free height. Runs once the window is on screen, because the frame's height is only known then.
+static void fitWindowToStreamTab(QWidget *window, int attempts = 20) {
+    if (!window || window->isMaximized() || window->isFullScreen()) return;
+    if (!window->isVisible()) {
+        if (attempts > 0)
+            QTimer::singleShot(100, window, [window, attempts] { fitWindowToStreamTab(window, attempts - 1); });
+        return;
+    }
+    int height = 1000;
+    if (const QScreen *screen = window->screen()) {
+        const QRect free = screen->availableGeometry();
+        const int frame = window->frameGeometry().height() - window->height();
+        height = std::min(height, free.height() - frame);
+        if (height > window->height()) {
+            window->resize(window->width(), height);
+            // Keep the taller window on the screen.
+            const int top = std::max(free.top(), std::min(window->frameGeometry().top(), free.bottom() + 1 - height - frame));
+            window->move(window->frameGeometry().left(), top);
+        }
     }
 }
 
@@ -1820,6 +1845,7 @@ void MainWindow::loadPersistedSettings() {
     const QByteArray geometry = settings.value("window/geometry").toByteArray();
     if (!geometry.isEmpty()) {
         restoreGeometry(geometry);
+        setProperty("forkGeometryRestored", true);  // keep the size the user left it at
     }
 
     if (streamIdInput_) {
@@ -2199,6 +2225,7 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
         windowListWidget_->requestThumbnailRefresh();
     }
     resize(1120, 820);  // Fork: the same size as a fresh start.
+    QTimer::singleShot(0, this, [this] { fitWindowToStreamTab(this); });
     refreshWindowList();
     refreshSelectedWindowPreview();
     updateGoLiveButton();
@@ -2518,7 +2545,17 @@ void MainWindow::setupUI() {
         scroll->setFrameShape(QFrame::NoFrame);
         // Fork: the scroll bar's space is always reserved. When it only appeared once a page grew
         // (opening a collapsed group), the page lost its width and everything shifted sideways.
+        // While there is nothing to scroll the bar is drawn transparent, so it is not seen.
         scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+        auto *bar = scroll->verticalScrollBar();
+        auto showOrHideBar = [bar](int minimum, int maximum) {
+            bar->setStyleSheet(maximum > minimum ? QString() : QStringLiteral(
+                "QScrollBar:vertical { background: transparent; }"
+                "QScrollBar::handle:vertical { background: transparent; }"
+                "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"));
+        };
+        connect(bar, &QScrollBar::rangeChanged, bar, showOrHideBar);
+        showOrHideBar(bar->minimum(), bar->maximum());
         scroll->setWidget(page);
         tabs->addTab(scroll, title);
         return pageLayout;
@@ -4251,6 +4288,9 @@ void MainWindow::setupUI() {
     setCentralWidget(central);
     resize(1120, 820);
     setMinimumSize(1060, 600);  // Fork: narrower than this cuts off the bottom bar's buttons
+    QTimer::singleShot(0, this, [this] {
+        if (!property("forkGeometryRestored").toBool()) fitWindowToStreamTab(this);
+    });
 
 }
 
