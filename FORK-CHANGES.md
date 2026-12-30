@@ -301,17 +301,19 @@ clicking "NDI Webcam Video".
 
 ### Match Source resolution (31 Dec 2026)
 
-- The Resolution list has "Match Source". The output keeps the shape of the selected window or
-  Spout sender and is scaled so its short side is at most 1080, never enlarged, with even numbers
-  inside the encoder's limits: a 3440x1440 game is sent as 2580x1080 instead of 1920x1080 with
-  black bars. A line under the box says what is being sent.
+- The Resolution list has "Match Source": the output is the selected window's or Spout sender's
+  exact size, so a 3440x1440 game is sent as 3440x1440 instead of 1920x1080 with black bars. Two
+  things can change the size: the encoder needs even numbers (an odd side loses one pixel), and a
+  source larger than 3840x2160 is scaled down in the same shape. A line under the box says what is
+  being sent. (The first version scaled the short side down to 1080; Jin asked for the exact size.)
 - It is a mode, saved as `video/matchSource`: the size follows the source when another one is
   selected and is re-read at go-live. Picking another size, typing one, or applying a preset turns
   it off. The box itself always holds a plain size, so everything that reads it is unchanged.
   `setMatchSource`, `applyMatchSource` in `main_window.cpp`.
 - A camera is not affected; it has its own size list.
-- Seen on the StreamPC with a 784x471 window: the box read 784x470, and a stream to a throwaway ID
-  was encoded at 784x470. Not tried with a real ultrawide game or a Spout sender of another shape.
+- Seen on the StreamPC: a 784x471 window gives 784x470, a 1920x1032 window gives 1920x1032, and a
+  stream to a throwaway ID was encoded at 784x470. Not tried with a source larger than the 1080p
+  screen here (a real ultrawide game) or with a Spout sender of another shape.
 
 ### README
 

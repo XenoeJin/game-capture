@@ -275,8 +275,8 @@ class MainWindow : public QMainWindow {
     uint64_t lastPicturesChanged_ = 0;
     qint64 lastPicturesChangedAtMs_ = 0;
     void refreshCameraModes(const QString &cameraId);
-    // Fork: "Match Source" in the Resolution list keeps the output the same shape as the selected
-    // window or Spout sender, scaled so its short side is at most 1080.
+    // Fork: "Match Source" in the Resolution list sends the selected window's or Spout sender's
+    // exact size.
     void setMatchSource(bool on);
     void applyMatchSource(bool announce = false);
     QLabel *matchSourceNote_ = nullptr;

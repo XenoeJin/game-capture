@@ -3326,7 +3326,7 @@ void MainWindow::setupUI() {
     resolutionSelect_->addItem("720x1280", QVariant("720x1280"));
     resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1280x720"));
     installComboWheelGuard(resolutionSelect_);
-    addHelpRow(pictureForm, "Resolution", resolutionSelect_, "Size of the picture sent to viewers. Pick a preset or type width x height, for example 2560x1440. Match Source keeps the shape of the selected window or sender.");
+    addHelpRow(pictureForm, "Resolution", resolutionSelect_, "Size of the picture sent to viewers. Pick a preset or type width x height, for example 2560x1440. Match Source sends the selected window's or sender's exact size.");
     matchSourceNote_ = new QLabel(this);
     matchSourceNote_->setObjectName("matchSourceNote");
     matchSourceNote_->setWordWrap(true);
@@ -4771,15 +4771,20 @@ void MainWindow::applyMatchSource(bool announce) {
     QString size = fallback.isEmpty() ? QStringLiteral("1920x1080") : fallback;
     QString note;
     if (sourceWidth >= 160 && sourceHeight >= 90) {
-        // Same shape, short side at most 1080, never enlarged, inside the encoder's limits, even numbers.
-        double scale = std::min(1.0, 1080.0 / std::min(sourceWidth, sourceHeight));
-        scale = std::min({scale, 3840.0 / sourceWidth, 2160.0 / sourceHeight});
+        // The source's exact size. Only two things can change it: the encoder needs even numbers
+        // (an odd side loses one pixel), and nothing larger than 3840x2160 can be sent (a larger
+        // source is scaled down in the same shape).
+        const double scale = std::min({1.0, 3840.0 / sourceWidth, 2160.0 / sourceHeight});
         const int width = std::clamp(int(std::lround(sourceWidth * scale)) & ~1, 160, 3840);
         const int height = std::clamp(int(std::lround(sourceHeight * scale)) & ~1, 90, 2160);
         size = QString("%1x%2").arg(width).arg(height);
         note = width == sourceWidth && height == sourceHeight
-            ? QString("Match Source: sending the source's own size, %1.").arg(size)
-            : QString("Match Source: the source is %1x%2 and is sent as %3.").arg(sourceWidth).arg(sourceHeight).arg(size);
+            ? QString("Match Source: sending the source's exact size, %1.").arg(size)
+            : scale < 1.0
+                ? QString("Match Source: the source is %1x%2, larger than the 3840x2160 limit, and is sent as %3.")
+                      .arg(sourceWidth).arg(sourceHeight).arg(size)
+                : QString("Match Source: the source is %1x%2 and is sent as %3 (sizes must be even).")
+                      .arg(sourceWidth).arg(sourceHeight).arg(size);
     } else {
         note = mode == "camera"
             ? QStringLiteral("Match Source: a camera uses its own size above.")
