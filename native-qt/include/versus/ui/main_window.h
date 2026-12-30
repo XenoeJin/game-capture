@@ -179,6 +179,8 @@ class MainWindow : public QMainWindow {
     QSpinBox *customBitrateSpin_ = nullptr;
     QSpinBox *viewerLimitSpin_ = nullptr;
     QCheckBox *roomModeLqCheck_ = nullptr;
+    QComboBox *roomLqSizeSelect_ = nullptr;   // Fork: size of the smaller room stream
+    QSpinBox *roomLqBitrateSpin_ = nullptr;   // Fork: its bitrate
     QCheckBox *freshFramesCheck_ = nullptr;
     QCheckBox *protectAudioCheck_ = nullptr;
     QCheckBox *adaptiveBitrateCheck_ = nullptr;

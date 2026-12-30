@@ -94,7 +94,7 @@ void StatsPanel::setupUI() {
     connectionsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     connectionsTable_->setSelectionMode(QAbstractItemView::NoSelection);
     connectionsTable_->setFocusPolicy(Qt::NoFocus);
-    connectionsTable_->setToolTip("Route: how the stream reaches this connection. Quality: full, or the 640x360 room stream. "
+    connectionsTable_->setToolTip("Route: how the stream reaches this connection. Quality: full, or low for the smaller room stream. "
                                   "Video and Audio: whether it is receiving each. Delay: round trip from its video reports.");
     mainLayout->addWidget(connectionsTable_);
 }

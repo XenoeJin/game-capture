@@ -1926,6 +1926,8 @@ void MainWindow::loadPersistedSettings() {
     }
     roomModeLqPreference_ =
         settings.value("stream/roomModeLqEnabled", true).toBool();
+    if (roomLqSizeSelect_) restoreComboByData(roomLqSizeSelect_, settings.value("stream/roomLqSize", "640x360"));
+    if (roomLqBitrateSpin_) roomLqBitrateSpin_->setValue(settings.value("stream/roomLqBitrateKbps", 2000).toInt());
     freshFramesCheck_->setChecked(settings.value("stream/freshFrames", false).toBool());
     protectAudioCheck_->setChecked(settings.value("stream/protectAudio", false).toBool());
     adaptiveBitrateCheck_->setChecked(settings.value("stream/adaptiveBitrate", false).toBool());
@@ -2142,6 +2144,8 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
+    settings.setValue("stream/roomLqSize", roomLqSizeSelect_ ? roomLqSizeSelect_->currentData().toString() : QString("640x360"));
+    settings.setValue("stream/roomLqBitrateKbps", roomLqBitrateSpin_ ? roomLqBitrateSpin_->value() : 2000);
     settings.setValue("stream/freshFrames", freshFramesCheck_->isChecked());
     settings.setValue("stream/protectAudio", protectAudioCheck_->isChecked());
     settings.setValue("stream/adaptiveBitrate", adaptiveBitrateCheck_->isChecked());
@@ -2411,8 +2415,14 @@ void MainWindow::connectSettingSignals() {
     if (roomModeLqCheck_) {
         connect(roomModeLqCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
             roomModeLqPreference_ = checked;
+            for (QWidget *field : std::initializer_list<QWidget *>{roomLqSizeSelect_, roomLqBitrateSpin_})
+                if (field) field->setEnabled(checked && roomModeLqCheck_->isEnabled());
             saveNow();
         });
+        if (roomLqSizeSelect_)
+            connect(roomLqSizeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        if (roomLqBitrateSpin_)
+            connect(roomLqBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
     }
     if (iceModeSelect_) {
         connect(iceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
@@ -3384,7 +3394,7 @@ void MainWindow::setupUI() {
     viewerLimitSpin_->setValue(10);
     viewerLimitSpin_->setSuffix(" viewers");
     installSpinWheelGuard(viewerLimitSpin_);
-    addHelpRow(viewersForm, "Viewer limit", viewerLimitSpin_, "The most viewers that can connect at the same time.");
+    addHelpRow(viewersForm, "Viewer limit", viewerLimitSpin_, "The most viewers that can receive video at the same time. Connections that take no video, such as a director who is not watching, do not count.");
 
     auto *roomQualityField = new QWidget(this);
     auto *roomQualityLayout = new QVBoxLayout(roomQualityField);
@@ -3392,13 +3402,41 @@ void MainWindow::setupUI() {
     roomQualityLayout->setSpacing(2);
 
     roomModeLqCheck_ = new QCheckBox(
-        "Send 640x360 to room guests and directors",
+        "Send a smaller picture to room guests and directors",
         roomQualityField);
     roomModeLqCheck_->setObjectName("roomModeLqCheck");
     roomModeLqCheck_->setChecked(true);
     roomModeLqCheck_->setToolTip(
-        "Enabled: non-scene room peers use the low-quality 640x360 tier. Disabled: room peers stay on the full-resolution HQ path.");
+        "Enabled: room guests and directors get the smaller stream set below; scenes get the full picture. Disabled: everyone in the room gets the full picture.");
     roomQualityLayout->addWidget(roomModeLqCheck_);
+
+    // Fork: the smaller stream's size and bitrate (the original's fixed 640x360 at 2000 kbps).
+    auto *roomLqRow = new QHBoxLayout();
+    roomLqRow->setContentsMargins(24, 0, 0, 0);
+    roomLqSizeSelect_ = new QComboBox(roomQualityField);
+    roomLqSizeSelect_->setObjectName("roomLqSizeSelect");
+    roomLqSizeSelect_->setAccessibleName("Smaller room stream size");
+    for (const char *size : {"640x360", "854x480", "960x540", "1280x720"})
+        roomLqSizeSelect_->addItem(size, QString(size));
+    roomLqSizeSelect_->setToolTip("Size of the picture room guests and directors get, at 30 frames a second. "
+                                  "It is encoded by the processor, so a larger size costs more processor time.");
+    installComboWheelGuard(roomLqSizeSelect_);
+    roomLqBitrateSpin_ = new QSpinBox(roomQualityField);
+    roomLqBitrateSpin_->setObjectName("roomLqBitrateSpin");
+    roomLqBitrateSpin_->setAccessibleName("Smaller room stream bitrate");
+    roomLqBitrateSpin_->setRange(300, 8000);
+    roomLqBitrateSpin_->setSingleStep(100);
+    roomLqBitrateSpin_->setValue(2000);
+    roomLqBitrateSpin_->setSuffix(" kbps");
+    roomLqBitrateSpin_->setToolTip("Bitrate of the smaller stream, for each guest or director that gets it.");
+    installSpinWheelGuard(roomLqBitrateSpin_);
+    roomLqRow->addWidget(new QLabel("Size", roomQualityField));
+    roomLqRow->addWidget(roomLqSizeSelect_);
+    roomLqRow->addSpacing(12);
+    roomLqRow->addWidget(new QLabel("Bitrate", roomQualityField));
+    roomLqRow->addWidget(roomLqBitrateSpin_);
+    roomLqRow->addStretch();
+    roomQualityLayout->addLayout(roomLqRow);
 
     roomModeLqAvailabilityLabel_ = new QLabel(
         "Room Quality is unavailable with this codec. Select H.264 to use it.",
@@ -5385,6 +5423,11 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.label = labelInput_ ? labelInput_->text().toStdString() : std::string();
     options.maxViewers = viewerLimitSpin_ ? viewerLimitSpin_->value() : 10;
     options.roomModeLqEnabled = roomModeLqPreference_;
+    if (roomLqSizeSelect_) {
+        const QStringList lqSize = roomLqSizeSelect_->currentData().toString().split('x');
+        if (lqSize.size() == 2) { options.roomLqWidth = lqSize[0].toInt(); options.roomLqHeight = lqSize[1].toInt(); }
+    }
+    if (roomLqBitrateSpin_) options.roomLqBitrateKbps = roomLqBitrateSpin_->value();
     options.freshFrames = options.output.protocol == output::Protocol::VdoNinja && freshFramesCheck_->isChecked();
     if (options.output.protocol == output::Protocol::Chunkcast && !options.output.audioOnly)
         options.freshFrames = chunkcastFreshFramesCheck_->isChecked();
@@ -7455,6 +7498,8 @@ void MainWindow::syncRoomModeLqUiState() {
         roomModeLqCheck_->setChecked(available && roomModeLqPreference_);
     }
     roomModeLqCheck_->setEnabled(configControlsEnabled_ && available);
+    for (QWidget *field : std::initializer_list<QWidget *>{roomLqSizeSelect_, roomLqBitrateSpin_})
+        if (field) field->setEnabled(configControlsEnabled_ && available && roomModeLqCheck_->isChecked());
 
     if (roomModeLqAvailabilityLabel_) {
         roomModeLqAvailabilityLabel_->setVisible(!available);

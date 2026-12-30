@@ -347,6 +347,35 @@ clicking "NDI Webcam Video".
 - Seen on the StreamPC with two browser viewers: both listed; one closed at 01:33:10 and the list
   and both counts showed one within about a second; with none left, zero rows and "No viewers".
 
+### Room stream size and bitrate; viewer limit counts video receivers (31 Dec 2026)
+
+- **The smaller stream for room guests and directors is adjustable.** It was fixed at 640x360,
+  2000 kbps. The Network tab has a Size list (640x360, 854x480, 960x540, 1280x720) and a Bitrate
+  box (300 to 8000 kbps) under "Send a smaller picture to room guests and directors"; the defaults
+  are the old values. `StartOptions::roomLqWidth/Height/BitrateKbps`, held in `roomLqWidth_` and
+  friends, replace the `kLq...` constants everywhere they were used, including the struggling-viewer
+  fallback that shares this encoder. Still H.264 only and 30 fps: the stream is encoded in software
+  as H.264 and a connection carries the one codec chosen for the stream.
+- Measured on the StreamPC (H.264 1080p60 12000 kbps by FFmpeg NVENC, concert footage restarted for
+  each condition, one scene viewer and one director, 30 s by cycle counter, fork plus FFmpeg child):
+  off 59.0 and 55.9 % of one core; 640x360 66.3 and 66.6; 854x480 73.5; 960x540 72.8; 1280x720
+  86.8 at 2000 kbps and 82.6 at 4000. The director received 1875 to 1966 kbps at the 2000 setting
+  and 3664 at 4000, against about 11,900 with the stream off. On a still picture the same sizes
+  cost +4.7, +7.8, +8.9 and +16.8 points (repeatable to 0.2). Figures in RESULTS.md.
+- **The viewer limit counts connections that receive video.** It counted every session, so
+  directors, guests with video off, the Bridge's member-list connection and connections kept for
+  90 seconds after leaving all used it up: Jin's room showed 10 connections, 3 watching, at a limit
+  of 10. Every connection is now admitted, up to a cap of four times the limit plus 16, and the
+  limit is applied in `applyPeerInitState` when a connection asks for video: if the limit's worth
+  of others are already receiving it, that connection is sent neither video nor sound, a warning is
+  logged and the app shows a message. It is not let in automatically when a place frees up.
+  Sound-only connections are not counted.
+- Seen live with the limit at 1: a viewer with `&novideo` did not count, the first video viewer got
+  the stream, the second was refused, and the bar read "1 watching (3 connected)".
+- Game Capture takes no part in VDO.Ninja's total room bitrate: a viewer's request for its own
+  bitrate is answered "unsupported" (only video off and on are honoured), because the picture is
+  encoded once, or twice with the smaller stream. Read from the source, not tested in a room.
+
 ### Stereo sender, viewer asking for six channels (31 Dec 2026, with the Bridge)
 
 Measured for Jin's question to the Bridge. Fork, stereo Opus 256 with RED. A plain stereo viewer

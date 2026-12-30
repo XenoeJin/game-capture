@@ -174,6 +174,11 @@ struct StartOptions {
     std::string salt = "vdo.ninja";
     int maxViewers = 10;
     bool roomModeLqEnabled = true;
+    // Fork: size and bitrate of the smaller stream for room guests and directors (the original's
+    // fixed 640x360 at 2000 kbps). Always 30 fps and H.264.
+    int roomLqWidth = 640;
+    int roomLqHeight = 360;
+    int roomLqBitrateKbps = 2000;
     bool remoteControlEnabled = false;
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
@@ -599,6 +604,7 @@ class VersusApp {
     std::atomic<int> liveLimitKbps_{0};
     int64_t nextViewerSampleMs_ = 0, fallbackRetryMs_ = 0;
     std::atomic<int> fallbackKbps_{0};
+    std::atomic<int> roomLqWidth_{640}, roomLqHeight_{360}, roomLqBitrateKbps_{2000};  // Fork: from StartOptions
     int64_t nextFallbackRateMs_ = 0, nextFallbackRaiseMs_ = 0, nextRateCheckMs_ = 0;
     bool fallbackRateFixed_ = false;
     // Owned by the serialized HQ encode path.

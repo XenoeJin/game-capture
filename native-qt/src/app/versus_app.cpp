@@ -4345,10 +4345,15 @@ void VersusApp::setupSignalingCallbacks() {
         std::shared_ptr<PeerSession> racedPeer;
         bool admitted = false;
         const int maxViewers = maxViewers_.load(std::memory_order_relaxed);
+        // Fork: the viewer limit counts connections that receive video (see applyPeerInitState).
+        // Whether a connection wants video is only known after it has connected, so every
+        // connection is admitted here, up to a generous cap that only guards against a flood:
+        // directors, guests with video off and member-list connections no longer use up the limit.
+        const int connectionCap = maxViewers <= 0 ? 0 : maxViewers * 4 + 16;
         {
             std::lock_guard<std::mutex> lock(peerSessionsMutex_);
             racedPeer = findPeerSessionForSignalLocked(uuid, {});
-            if (!racedPeer && (maxViewers <= 0 || static_cast<int>(peerSessions_.size()) < maxViewers)) {
+            if (!racedPeer && (connectionCap <= 0 || static_cast<int>(peerSessions_.size()) < connectionCap)) {
                 admitted = peerSessions_.emplace(key, peer).second;
                 if (admitted) {
                     int sameUuidOwnerCount = 0;
@@ -4380,8 +4385,8 @@ void VersusApp::setupSignalingCallbacks() {
             return;
         }
         if (!admitted) {
-            spdlog::warn("[Signaling] Viewer limit reached (max={}); rejecting {}:{}",
-                         maxViewers,
+            spdlog::warn("[Signaling] Connection cap reached (cap={}); rejecting {}:{}",
+                         connectionCap,
                          uuid,
                          resolvedSession);
             return;
@@ -5198,6 +5203,10 @@ VersusApp::RoomQualityWarningTicket VersusApp::transitionRoomQualityLifecycle(
             std::unique_lock<std::mutex> lifecycleLock(lifecycleStateMutex_);
             if (activationOptions) {
                 startOptions_ = *activationOptions;
+                // Fork: the smaller room stream's size and bitrate, fixed for this stream.
+                roomLqWidth_.store(std::clamp(activationOptions->roomLqWidth & ~1, 320, 1920));
+                roomLqHeight_.store(std::clamp(activationOptions->roomLqHeight & ~1, 180, 1080));
+                roomLqBitrateKbps_.store(std::clamp(activationOptions->roomLqBitrateKbps, 300, 8000));
                 room_ = activationOptions->room;
                 password_ = activationOptions->password;
                 salt_ = sessionSalt;
@@ -5235,6 +5244,35 @@ void VersusApp::applyPeerInitState(const std::shared_ptr<PeerSession> &peer,
                                    bool audioEnabled) {
     if (!peer) {
         return;
+    }
+    // Fork: the viewer limit. A connection that asks for video when the limit's worth of others
+    // are already receiving it is sent neither video nor sound, as if it had been turned away;
+    // it stays connected and can be let in when it reconnects after a place is free.
+    if (videoEnabled) {
+        const int maxViewers = maxViewers_.load(std::memory_order_relaxed);
+        int watching = 0;
+        if (maxViewers > 0) {
+            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+            for (const auto &[key, other] : peerSessions_) {
+                (void)key;
+                if (other && other != peer && other->initReceived.load(std::memory_order_relaxed) &&
+                    other->videoEnabled.load(std::memory_order_relaxed) &&
+                    other->disconnectedSinceMs.load(std::memory_order_relaxed) == 0) {
+                    ++watching;
+                }
+            }
+        }
+        if (maxViewers > 0 && watching >= maxViewers) {
+            spdlog::warn("[App] Viewer limit reached ({} receiving video, limit {}); not sending to {}:{}",
+                         watching, maxViewers, peer->uuid, peer->session);
+            recordPeerEvent(peer, "viewer-limit-refused");
+            emitRuntimeEvent("Viewer limit reached (" + std::to_string(watching) +
+                                 " receiving video): a new viewer was not sent the stream. "
+                                 "Raise the Viewer limit on the Network tab to let more in.",
+                             false);
+            videoEnabled = false;
+            audioEnabled = false;
+        }
     }
     std::lock_guard<std::recursive_mutex> initLock(peer->initStateMutex);
 
@@ -5394,7 +5432,7 @@ bool VersusApp::ensureLqEncoderInitializedLocked(bool directFallback) {
 #ifdef __APPLE__
     // A small HQ output must not limit the independent 640x360 room preview's
     // native detail. Windows capture already retains the source-sized image.
-    if (windowCapture_.isCapturing() && !windowCapture_.ensureFrameSize(kLqWidth, kLqHeight)) {
+    if (windowCapture_.isCapturing() && !windowCapture_.ensureFrameSize(roomLqWidth_.load(), roomLqHeight_.load())) {
         spdlog::error("[App] Could not enlarge native window capture for the LQ preview");
         return false;
     }
@@ -5414,11 +5452,11 @@ bool VersusApp::ensureLqEncoderInitializedLocked(bool directFallback) {
     lqConfig.forceFfmpegNvenc = false;
     lqConfig.ffmpegPath.clear();
     lqConfig.ffmpegOptions.clear();
-    lqConfig.width = kLqWidth;
-    lqConfig.height = kLqHeight;
+    lqConfig.width = roomLqWidth_.load();
+    lqConfig.height = roomLqHeight_.load();
     lqConfig.frameRate = kLqFps;
-    lqConfig.bitrate = kLqBitrateKbps;
-    lqConfig.minBitrate = 1000;
+    lqConfig.bitrate = roomLqBitrateKbps_.load();
+    lqConfig.minBitrate = std::min(1000, roomLqBitrateKbps_.load() / 2);
 #if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
     // The Windows encoder can take a GOP to honor a rate change. Start at
     // the recovery rate so the first keyframe also fits the smaller link.
@@ -5427,7 +5465,7 @@ bool VersusApp::ensureLqEncoderInitializedLocked(bool directFallback) {
         lqConfig.minBitrate = 500;
     }
 #endif
-    lqConfig.maxBitrate = 3000;
+    lqConfig.maxBitrate = std::max(3000, roomLqBitrateKbps_.load() * 3 / 2);
     lqConfig.gopSize = 30;
     lqConfig.bFrames = 0;
     lqConfig.lowLatency = true;
@@ -5438,7 +5476,7 @@ bool VersusApp::ensureLqEncoderInitializedLocked(bool directFallback) {
     }
 
     if (directFallback) {
-        fallbackRateFixed_ = lqConfig.bitrate == kLqBitrateKbps;
+        fallbackRateFixed_ = lqConfig.bitrate == roomLqBitrateKbps_.load();
         fallbackKbps_ = lqConfig.bitrate;
         nextFallbackRateMs_ = steadyNowMs() + 3000;
         nextFallbackRaiseMs_ = 0;
@@ -5448,10 +5486,10 @@ bool VersusApp::ensureLqEncoderInitializedLocked(bool directFallback) {
     publishVideoStateSnapshotLocked();
     spdlog::info("[App] LQ encoder active: {} ({}x{}@{} {}kbps)",
                  videoEncoderLq_.activeEncoderName(),
-                 kLqWidth,
-                 kLqHeight,
+                 roomLqWidth_.load(),
+                 roomLqHeight_.load(),
                  kLqFps,
-                 directFallback ? fallbackKbps_.load() : kLqBitrateKbps);
+                 directFallback ? fallbackKbps_.load() : roomLqBitrateKbps_.load());
     return true;
 }
 
@@ -5527,9 +5565,9 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
             ? videoState.config.bitrate
             : (requestedVideoBitrate > 0
                    ? requestedVideoBitrate
-                   : (peerWantsLq ? kLqBitrateKbps : videoState.config.bitrate));
-    const int effectiveWidth = peerWantsLq ? kLqWidth : videoState.hqWidth;
-    const int effectiveHeight = peerWantsLq ? kLqHeight : videoState.hqHeight;
+                   : (peerWantsLq ? roomLqBitrateKbps_.load() : videoState.config.bitrate));
+    const int effectiveWidth = peerWantsLq ? roomLqWidth_.load() : videoState.hqWidth;
+    const int effectiveHeight = peerWantsLq ? roomLqHeight_.load() : videoState.hqHeight;
     const int effectiveFps = peerWantsLq ? kLqFps : videoState.config.frameRate;
     const StreamMetrics streamMetrics = buildStreamMetricsSnapshot(false);
     const double aggregateVideoKbps = streamMetrics.videoBitrateKbps;
@@ -7195,8 +7233,8 @@ bool VersusApp::selectViewerQualityLocked(const std::vector<std::shared_ptr<Peer
         liveLimitKbps_ > 0 ? liveLimitKbps_.load() : videoConfig_.bitrate;
     const bool eligible = !peers.empty() && nowMs >= fallbackRetryMs_ &&
         videoConfig_.codec == video::VideoCodec::H264 && !videoConfig_.enableAlpha &&
-        !videoConfig_.packedAlpha && target > kLqBitrateKbps && activeHqWidth_ >= kLqWidth &&
-        activeHqHeight_ >= kLqHeight && (activeHqWidth_ > kLqWidth || activeHqHeight_ > kLqHeight);
+        !videoConfig_.packedAlpha && target > roomLqBitrateKbps_.load() && activeHqWidth_ >= roomLqWidth_.load() &&
+        activeHqHeight_ >= roomLqHeight_.load() && (activeHqWidth_ > roomLqWidth_.load() || activeHqHeight_ > roomLqHeight_.load());
     if (eligible && nowMs >= nextViewerSampleMs_) {
         nextViewerSampleMs_ = nowMs + 100;
         for (const auto &peer : peers) {
@@ -7272,7 +7310,7 @@ bool VersusApp::selectViewerQualityLocked(const std::vector<std::shared_ptr<Peer
         const int rate = fallbackKbps_.load();
         if (rate && !fallbackRateFixed_ && nowMs >= nextFallbackRateMs_) {
             const int next = lower ? std::max(500, rate * 2 / 3) :
-                raise && nowMs >= nextFallbackRaiseMs_ ? std::min(kLqBitrateKbps, rate + 200) : rate;
+                raise && nowMs >= nextFallbackRaiseMs_ ? std::min(roomLqBitrateKbps_.load(), rate + 200) : rate;
             if (next != rate) {
                 if (videoEncoderLq_.tryLiveBitrate(next)) fallbackKbps_ = next;
                 else fallbackRateFixed_ = true;
@@ -8444,7 +8482,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         packet.data = lqPacket.data;
         packet.pts = lqPacket.sourceTimestamp;
         packet.isKeyframe = lqPacket.isKeyframe;
-        packet.pacingBitrateKbps = directFallback ? fallbackKbps_.load() : kLqBitrateKbps;
+        packet.pacingBitrateKbps = directFallback ? fallbackKbps_.load() : roomLqBitrateKbps_.load();
         for (const auto &peer : lqPeers) {
             if (!peer || !peer->client) {
                 continue;
@@ -8477,8 +8515,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 peer->videoFramesSent.fetch_add(1, std::memory_order_relaxed);
                 advanceMonotonic(peer->lastPrimaryPtsSent, packet.pts);
                 if (sentWidth <= 0 || sentHeight <= 0) {
-                    sentWidth = kLqWidth;
-                    sentHeight = kLqHeight;
+                    sentWidth = roomLqWidth_.load();
+                    sentHeight = roomLqHeight_.load();
                 }
                 if (packet.isKeyframe) {
                     sentKeyframe = true;

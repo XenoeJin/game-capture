@@ -1203,7 +1203,11 @@ void TestMainWindow::testRoomModeQualityToggle() {
     auto *roomModeLqCheck = window_->findChild<QCheckBox*>("roomModeLqCheck");
     QVERIFY(roomModeLqCheck != nullptr);
     QVERIFY(roomModeLqCheck->isChecked());
-    QVERIFY(roomModeLqCheck->text().contains("640x360"));
+    // Fork: the size is a setting now; the label names the purpose instead of 640x360.
+    QVERIFY(roomModeLqCheck->text().contains("smaller picture"));
+    auto *roomLqSize = window_->findChild<QComboBox *>("roomLqSizeSelect");
+    QVERIFY(roomLqSize != nullptr);
+    QCOMPARE(roomLqSize->currentData().toString(), QString("640x360"));
 }
 
 void TestMainWindow::testRoomQualityAvailabilityExplanationInitialState() {
