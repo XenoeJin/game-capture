@@ -146,8 +146,14 @@ static const QString DEFAULT_MICROPHONE_LABEL = QStringLiteral("System default")
 static const QString DEFAULT_MICROPHONE_LABEL = QStringLiteral("Windows default");
 #endif
 
-static QString canonicalResolution(const QString &text) {
+// Fork: shown after the size in the Resolution box while Match Source is on, as in
+// "3440x1440 (Match Source)". canonicalResolution ignores it, so every reader still gets the size.
+static const QString kMatchSourceSuffix = QStringLiteral(" (Match Source)");
+
+static QString canonicalResolution(const QString &input) {
     static const QRegularExpression pattern(QStringLiteral("^\\s*([0-9]{1,4})\\s*[xX\\x{00d7}]\\s*([0-9]{1,4})\\s*$"));
+    QString text = input;
+    if (text.endsWith(kMatchSourceSuffix, Qt::CaseInsensitive)) text.chop(kMatchSourceSuffix.size());
     const auto match = pattern.match(text);
     if (!match.hasMatch()) return {};
     const int width = match.captured(1).toInt(), height = match.captured(2).toInt();
@@ -3313,7 +3319,7 @@ void MainWindow::setupUI() {
     resolutionSelect_->setAccessibleName("Stream resolution");
     resolutionSelect_->setEditable(true);
     resolutionSelect_->setInsertPolicy(QComboBox::NoInsert);
-    resolutionSelect_->lineEdit()->setMaxLength(24);
+    resolutionSelect_->lineEdit()->setMaxLength(40);  // room for " (Match Source)"
     resolutionSelect_->lineEdit()->setAccessibleName("Custom stream resolution");
     resolutionSelect_->setToolTip("Choose a preset or type width x height, such as 2560x1440 or 3440x1440. Use even dimensions: width 160–3840, height 90–2160. Higher resolutions need more encoder capacity.");
     resolutionSelect_->addItem("Match Source", QVariant("source"));  // Fork: see applyMatchSource
@@ -4366,6 +4372,7 @@ void MainWindow::setupUI() {
         const bool grownOnce = settings.value("window/tallDefaultApplied", false).toBool();
         if (!property("forkGeometryRestored").toBool() || !grownOnce) fitWindowToStreamTab(this);
         settings.setValue("window/tallDefaultApplied", true);
+        applyMatchSource();  // a saved Match Source shows in the box from the start
     });
 
 }
@@ -4749,6 +4756,11 @@ void MainWindow::setMatchSource(bool on) {
     if (!resolutionSelect_ || resolutionSelect_->property("matchSource").toBool() == on) return;
     resolutionSelect_->setProperty("matchSource", on);
     if (!on && matchSourceNote_) matchSourceNote_->setVisible(false);
+    if (!on && resolutionSelect_->currentText().endsWith(kMatchSourceSuffix, Qt::CaseInsensitive)) {
+        QString plain = resolutionSelect_->currentText();
+        plain.chop(kMatchSourceSuffix.size());
+        resolutionSelect_->setEditText(plain);
+    }
     if (!loadingPersistedSettings_) savePersistedSettings();
 }
 
@@ -4791,7 +4803,8 @@ void MainWindow::applyMatchSource(bool announce) {
             : QStringLiteral("Match Source: select a window or sender on the Stream tab; using %1 until then.").arg(size);
     }
     resolutionSelect_->setCurrentIndex(resolutionSelect_->findData(size));  // -1 for a size not in the list
-    if (resolutionSelect_->currentText() != size) resolutionSelect_->setEditText(size);
+    const QString shown = size + kMatchSourceSuffix;  // the box says that it is following the source
+    if (resolutionSelect_->currentText() != shown) resolutionSelect_->setEditText(shown);
     if (matchSourceNote_) {
         matchSourceNote_->setText(note);
         matchSourceNote_->setVisible(true);

@@ -310,6 +310,9 @@ clicking "NDI Webcam Video".
   selected and is re-read at go-live. Picking another size, typing one, or applying a preset turns
   it off. The box itself always holds a plain size, so everything that reads it is unchanged.
   `setMatchSource`, `applyMatchSource` in `main_window.cpp`.
+- While it is on, the box shows the size followed by "(Match Source)", for example
+  "3440x1440 (Match Source)". `canonicalResolution` ignores that suffix, so saving, go-live and the
+  preview still read the plain size.
 - A camera is not affected; it has its own size list.
 - Seen on the StreamPC: a 784x471 window gives 784x470, a 1920x1032 window gives 1920x1032, and a
   stream to a throwaway ID was encoded at 784x470. Not tried with a source larger than the 1080p
