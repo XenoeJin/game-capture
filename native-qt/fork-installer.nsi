@@ -17,6 +17,10 @@ Unicode true
 !ifndef FORK_BUILD
 !define FORK_BUILD "dev"
 !endif
+; The fork's own version, as the app shows it (for example 0.2.71-fork.1).
+!ifndef FORK_VERSION
+!define FORK_VERSION "${VERSION}-fork-${FORK_BUILD}"
+!endif
 !ifndef STAGE_DIR
 !error "Pass /DSTAGE_DIR=<folder holding the staged fork>"
 !endif
@@ -38,7 +42,7 @@ SetCompressor /SOLID lzma
 
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
-VIAddVersionKey "ProductVersion" "${VERSION}-fork-${FORK_BUILD}"
+VIAddVersionKey "ProductVersion" "${FORK_VERSION}"
 VIAddVersionKey "FileDescription" "Game Capture Fork (unofficial build) setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "AGPL-3.0. Unofficial fork of Game Capture by Steve Seguin."
@@ -46,7 +50,7 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0. Unofficial fork of Game Capture by S
 !define MUI_ABORTWARNING
 !define MUI_ICON "resources\vdoninja.ico"
 !define MUI_UNICON "resources\vdoninja.ico"
-!define MUI_WELCOMEPAGE_TEXT "This installs the unofficial fork of Game Capture, build ${FORK_BUILD}.$\r$\n$\r$\nIt installs beside the official Game Capture and leaves it alone: its own folder, settings, shortcuts and Windows Firewall rule.$\r$\n$\r$\nClose the fork if it is running, then continue."
+!define MUI_WELCOMEPAGE_TEXT "This installs the unofficial fork of Game Capture, version ${FORK_VERSION}.$\r$\n$\r$\nIt installs beside the official Game Capture and leaves it alone: its own folder, settings, shortcuts and Windows Firewall rule.$\r$\n$\r$\nClose the fork if it is running, then continue."
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -171,7 +175,7 @@ folder_ok:
     WriteRegStr HKLM "${REG_UNINSTALL}" "DisplayName" "Game Capture Fork (unofficial build)"
     WriteRegStr HKLM "${REG_UNINSTALL}" "UninstallString" "$INSTDIR\uninstall.exe"
     WriteRegStr HKLM "${REG_UNINSTALL}" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKLM "${REG_UNINSTALL}" "DisplayVersion" "${VERSION}-fork-${FORK_BUILD}"
+    WriteRegStr HKLM "${REG_UNINSTALL}" "DisplayVersion" "${FORK_VERSION}"
     WriteRegStr HKLM "${REG_UNINSTALL}" "DisplayIcon" "$INSTDIR\game-capture.exe"
     WriteRegStr HKLM "${REG_UNINSTALL}" "Publisher" "Private fork (not VDO.Ninja)"
     WriteRegDWORD HKLM "${REG_UNINSTALL}" "NoModify" 1

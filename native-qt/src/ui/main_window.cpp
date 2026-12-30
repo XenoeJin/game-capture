@@ -1,6 +1,7 @@
 #include "versus/ui/main_window.h"
 
 #include "versus/ui/update_checker.h"
+#include "fork_version.h"
 #include "versus/ui/preview_surface.h"
 #include "versus/video/camera_capture.h"
 #include "versus/video/spout_capture.h"
@@ -134,6 +135,9 @@ static constexpr int kForkOpusStereoKbps = 160;
 static constexpr int kForkOpusSixChannelKbps = 510;
 static const QString APP_TRAY_LIVE = "Game Capture - LIVE";
 static const QString APP_VERSION_TEXT = QStringLiteral(APP_VERSION);
+// Fork: the fork's own version, shown to the user. APP_VERSION stays the official version the fork
+// is based on; it is what the app tells viewers and what the update check compares.
+static const QString FORK_VERSION_TEXT = QStringLiteral(FORK_VERSION);
 static const QString APP_SETTINGS_ORG = "VDO.Ninja";
 static const QString APP_SETTINGS_NAME = "Game Capture Fork";
 #ifdef __APPLE__
@@ -2547,8 +2551,8 @@ void MainWindow::setupMenuBar() {
         QMessageBox::about(
             this,
             "About Game Capture",
-            QString("%1\nVersion %2\nPowered by VDO.Ninja")
-                .arg(APP_BRAND, APP_VERSION_TEXT));
+            QString("%1\nVersion %2\nBased on Game Capture %3 by Steve Seguin\nPowered by VDO.Ninja")
+                .arg(APP_BRAND, FORK_VERSION_TEXT, APP_VERSION_TEXT));
     });
     helpMenu->addSeparator();
     auto *openLogsAction = helpMenu->addAction("Open Log Folder");
@@ -4108,7 +4112,7 @@ void MainWindow::setupUI() {
     auto *releasesLink = new QLabel(this);
     releasesLink->setObjectName("releasesLink");
     releasesLink->setText(QString("<a href=\"%1\" style=\"color: %2;\">%3</a>")
-                              .arg(QString::fromLatin1(ReleasesUrl), COLOR_ACCENT, tr("Releases")));
+                              .arg(QString::fromLatin1(ReleasesUrl), COLOR_ACCENT, tr("Official releases")));
     releasesLink->setStyleSheet("font-size: 11px;");
     releasesLink->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
     releasesLink->setVisible(false);
@@ -4117,7 +4121,7 @@ void MainWindow::setupUI() {
     });
     footerLayout->addWidget(releasesLink);
     footerLayout->addStretch();
-    auto *versionLabel = new QLabel(QString("Version %1").arg(APP_VERSION_TEXT), this);
+    auto *versionLabel = new QLabel(QString("Version %1").arg(FORK_VERSION_TEXT), this);
     versionLabel->setObjectName("versionLabel");
     versionLabel->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     footerLayout->addWidget(versionLabel);
@@ -4136,10 +4140,12 @@ void MainWindow::setupUI() {
             const auto &result = checker->result();
             switch (result.status) {
             case UpdateStatus::UpToDate:
-                updateLabel->setText(tr("You\u2019re up to date"));
+                // Fork: the check compares the official version this fork is based on.
+                updateLabel->setText(tr("Based on the latest official version (%1)").arg(APP_VERSION_TEXT));
                 break;
             case UpdateStatus::Available:
-                updateLabel->setText(tr("New version available: v%1").arg(result.version));
+                updateLabel->setText(tr("Official v%1 is out; this fork is based on %2")
+                                         .arg(result.version, APP_VERSION_TEXT));
                 break;
             case UpdateStatus::Checking:
                 updateLabel->setText(tr("Checking for updates\u2026"));

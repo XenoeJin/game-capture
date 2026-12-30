@@ -329,6 +329,18 @@ target_compile_definitions(game-capture PRIVATE
     APP_VERSION="${PROJECT_VERSION}"
 )
 
+# Fork: the fork's own version (see cmake/fork_version.cmake), regenerated on every build so it
+# always names the commit that was built. APP_VERSION stays the official one for the protocol.
+set(FORK_VERSION_DIR "${CMAKE_CURRENT_BINARY_DIR}/fork-version")
+add_custom_target(fork-version ALL
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DBASE=${PROJECT_VERSION}
+            -DOUT=${FORK_VERSION_DIR}/fork_version.h -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/fork_version.cmake
+    BYPRODUCTS ${FORK_VERSION_DIR}/fork_version.h
+    COMMENT "Fork version"
+    VERBATIM)
+add_dependencies(game-capture fork-version)
+target_include_directories(game-capture PRIVATE ${FORK_VERSION_DIR})
+
 target_include_directories(game-capture PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
@@ -491,6 +503,8 @@ if(VERSUS_BUILD_TESTS)
     target_compile_definitions(versus-lib PUBLIC
         APP_VERSION="${PROJECT_VERSION}"
     )
+    add_dependencies(versus-lib fork-version)
+    target_include_directories(versus-lib PUBLIC ${FORK_VERSION_DIR})
     target_include_directories(versus-lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(versus-lib PUBLIC
         ${VERSUS_PLATFORM_LIBRARIES}

@@ -264,6 +264,23 @@ clicking "NDI Webcam Video".
   open and a retry. Before, the log shows 8-second opens back to back. OBS Virtual Camera still
   previews at 60 fps and goes live.
 
+### The fork's own version (30 Dec 2026)
+
+- The fork is numbered `<official version>-fork.<N>`, first `0.2.71-fork.1`. `N` is the one line in
+  `native-qt/FORK_RELEASE`; it restarts at 1 when the fork moves to a new official version.
+- `native-qt/cmake/fork_version.cmake` runs on every build and writes `fork_version.h`: the plain
+  number when HEAD is the commit tagged `v<number>` with nothing changed, otherwise
+  `<number>+<commit>` (and `.changed` with uncommitted edits), so an in-between build can always be
+  told from a release.
+- Shown in Help > About and at the foot of the Statistics tab; the setup program and Windows'
+  installed-apps list use the same text. `APP_VERSION` stays the official version: it is what the
+  app tells viewers and what the update check compares.
+- The update line no longer offers the official installer as an update. It reads "Based on the
+  latest official version (0.2.71)" or "Official v0.2.72 is out; this fork is based on 0.2.71",
+  with a link named "Official releases".
+- **Making a release:** raise `FORK_RELEASE`, commit, tag the commit `v<number>`, build, then
+  `fork-installer.ps1` (folder above the repository) names the setup program after the version.
+
 ### README
 
 - `README.md` is the fork's own: what the fork is, what it changes, Windows only, no downloads. The
